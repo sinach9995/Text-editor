@@ -15,12 +15,16 @@ class DocumentTextTest {
         assertEquals(DocumentText.Format.DOCX, DocumentText.format("notes.DOCX", null))
         assertEquals(DocumentText.Format.XLSX, DocumentText.format("sheet.xlsx", null))
         assertEquals(DocumentText.Format.PDF, DocumentText.format(null, "application/pdf"))
+        assertEquals(DocumentText.Format.IMAGE, DocumentText.format("photo.png", null))
+        assertEquals(DocumentText.Format.IMAGE, DocumentText.format(null, "image/jpeg"))
         assertEquals(DocumentText.Format.TEXT, DocumentText.format("readme.md", null))
         assertEquals(DocumentText.Format.TEXT, DocumentText.format("README", null))
         assertEquals(DocumentText.Format.TEXT, DocumentText.format(null, "application/octet-stream"))
         assertEquals(DocumentText.Format.UNSUPPORTED, DocumentText.format("old.doc", null))
         assertTrue(DocumentText.isRichDocument("a.pdf", null))
         assertEquals("Invoice.pdf", DocumentText.cacheName("Invoice", "application/pdf"))
+        assertEquals("photo.jpg", DocumentText.cacheName("photo", "image/jpeg"))
+        assertEquals(DocumentText.MAX_PDF_SOURCE_BYTES, DocumentText.maxSourceBytes("big.pdf", null))
     }
 
     @Test
@@ -36,6 +40,36 @@ class DocumentTextTest {
         )
         val error = runCatching { DocumentText.extract(file, "bomb.docx", null) }.exceptionOrNull()
         assertTrue(error is DocumentText.UnsupportedException)
+    }
+
+    @Test
+    fun rejectsDoctypeInUtf16AndBehindPrologPadding() {
+        val prolog = """<?xml version="1.0" encoding="UTF-16"?>""" + "\n" +
+            "<!-- a comment long enough to push the declaration past any small window -->\n" +
+            """<!DOCTYPE lolz [<!ENTITY lol "lol">]>"""
+        val body = prolog + """
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:body><w:p><w:r><w:t>&lol;</w:t></w:r></w:p></w:body>
+            </w:document>
+        """.trimIndent()
+        for (bytes in listOf(body.toByteArray(Charsets.UTF_16LE), body.toByteArray(Charsets.UTF_16BE))) {
+            val file = zipBytes("word/document.xml" to bytes)
+            val error = runCatching { DocumentText.extract(file, "bomb.docx", null) }.exceptionOrNull()
+            assertTrue(error is DocumentText.UnsupportedException)
+        }
+    }
+
+    @Test
+    fun keepsTextContainingDoctypeLookingWords() {
+        val file = zip(
+            "word/document.xml" to """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:body><w:p><w:r><w:t>send &lt;!DOCTYPE here</w:t></w:r></w:p></w:body>
+                </w:document>
+            """.trimIndent()
+        )
+        assertEquals("send <!DOCTYPE here", DocumentText.extract(file, "notes.docx", null))
     }
 
     @Test
@@ -94,13 +128,16 @@ class DocumentTextTest {
         assertEquals("Hello\tInline\n42", DocumentText.extract(file, "sheet.xlsx", null))
     }
 
-    private fun zip(vararg entries: Pair<String, String>): File {
+    private fun zip(vararg entries: Pair<String, String>): File =
+        zipBytes(*entries.map { (name, content) -> name to content.toByteArray(Charsets.UTF_8) }.toTypedArray())
+
+    private fun zipBytes(vararg entries: Pair<String, ByteArray>): File {
         val file = File.createTempFile("hermes-doc-test-", ".zip")
         file.deleteOnExit()
         ZipOutputStream(file.outputStream()).use { out ->
             for ((name, content) in entries) {
                 out.putNextEntry(ZipEntry(name))
-                out.write(content.toByteArray(Charsets.UTF_8))
+                out.write(content)
                 out.closeEntry()
             }
         }

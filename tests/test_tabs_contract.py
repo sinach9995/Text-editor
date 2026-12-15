@@ -293,8 +293,8 @@ check("Help dialog aligns system bar icon appearance with light/dark theme",
       and "isAppearanceLightStatusBars" in MAIN)
 
 # --- Version + CI ---------------------------------------------------------
-check("versionName is 1.8.0", 'versionName = "1.8.0"' in GRADLE)
-check("versionCode was bumped to 18", "versionCode = 18" in GRADLE)
+check("versionName is 1.9.0", 'versionName = "1.9.0"' in GRADLE)
+check("versionCode was bumped to 19", "versionCode = 19" in GRADLE)
 check("JVM unit tests are declared", 'testImplementation("junit:junit' in GRADLE)
 check("CI runs the JVM unit tests", "testDebugUnitTest" in WORKFLOW)
 check("JVM tests cover codec, reader, history, and anchors",

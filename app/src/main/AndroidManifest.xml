@@ -38,6 +38,7 @@
                 <data android:mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" />
                 <data android:mimeType="application/vnd.ms-word.document.macroenabled.12" />
                 <data android:mimeType="application/vnd.ms-excel.sheet.macroenabled.12" />
+                <data android:mimeType="image/*" />
             </intent-filter>
         </activity>
     </application>

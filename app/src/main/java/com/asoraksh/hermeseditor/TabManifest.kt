@@ -20,6 +20,7 @@ data class TabRecord(
     val docRtl: Boolean,
     val scrollY: Int,
     val readOnly: Boolean = false,
+    val image: Boolean = false,
 )
 
 data class TabManifest(val tabs: List<TabRecord>, val activeTabId: String)
@@ -51,6 +52,7 @@ object TabManifestCodec {
                     .put("rtl", tab.docRtl)
                     .put("scroll", tab.scrollY)
                     .put("readOnly", tab.readOnly)
+                    .put("image", tab.image)
             )
         }
         root.put("tabs", array)
@@ -77,6 +79,7 @@ object TabManifestCodec {
                         docRtl = item.optBoolean("rtl", false),
                         scrollY = item.optInt("scroll", 0).coerceAtLeast(0),
                         readOnly = item.optBoolean("readOnly", false),
+                        image = item.optBoolean("image", false),
                     )
                 )
             }
@@ -100,6 +103,7 @@ object TabManifestCodec {
                     docRtl = false,
                     scrollY = 0,
                     readOnly = false,
+                    image = false,
                 )
             ),
             activeTabId = "tab_1",

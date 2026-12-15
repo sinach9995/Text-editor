@@ -136,7 +136,7 @@ check("attachDraft keeps the v1.5 signature", "fun attachDraft(recoveryFile: Fil
 check("setDocument invalidates an in-flight hydrate", "tab.loadToken++" in set_doc)
 check("an incoming file opens beside the open documents, not over them",
       "openIncoming(uri)" in MAIN and "pendingIncoming" not in MAIN
-      and "vm.openInNewTab(target, displayName(target), text, readOnly = rich)" in open_uri)
+      and "vm.openInNewTab(target, displayName(target), text, readOnly = rich, image = image)" in open_uri)
 
 # --- Grants ---------------------------------------------------------------
 check("writeTabToUri persists the grant and backs both Save and Save As",
@@ -150,6 +150,10 @@ check("writeTabToUri compares written text with that tab's live hydrated text",
       "vm.sameText(tabId, draft)" in write_tab and "val tabId = takeSaveTabId()" in write_tab and "vm.awaitTextOf(tabId)" in write_tab)
 check("writeTabToUri clears dirty state only under the guard",
       "if (vm.sameText(tabId, draft)) vm.markClean(tabId)" in write_tab and write_tab.count("markClean(") == 1)
+check("no tab can save plain text over a Word/Excel/PDF/picture target",
+      "if (DocumentText.isRichFormat(targetFormat))" in write_tab
+      and "notifyMessage(getString(R.string.err_doc_save_target))" in write_tab
+      and "DocumentText.isRichFormat(targetFormat)" in body(MAIN, "private val exportDocument ="));
 check("failed Save As does not re-open the Save As prompt",
       "if (saveAs) notifyMessage(getString(R.string.save_failed))" in write_tab and "else fallbackSaveAsAfterDenied(failure)" in write_tab)
 check("pending save tab survives Activity recreation",
@@ -210,7 +214,7 @@ check("document operations take the tab id instead of resolving activeTab",
       "fun setDocument(tabId: String" in VM and "fun setDocumentUri(tabId: String" in VM
       and "fun renameTitle(tabId: String" in VM)
 check("open paths add a tab instead of replacing the active one",
-      "vm.openInNewTab(target, displayName(target), text, readOnly = rich)" in open_uri
+      "vm.openInNewTab(target, displayName(target), text, readOnly = rich, image = image)" in open_uri
       and "vm.setDocument(tabId" not in open_uri
       and "vm.setDocument(tabId" not in open_doc and "vm.setDocument(tabId" not in open_in)
 check("a share on cold start rebuilds the tab strip before it is applied",
@@ -260,6 +264,11 @@ check("the manifest accepts Word, Excel and PDF from other apps",
 check("the document reader initialises PDFBox before parsing",
       "ensurePdfInitialized()" in rich and "PdfText.initialize(this)" in MAIN
       and "DocumentText.extract(" in rich)
+check("pictures open in a read-only preview tab",
+      "val image = DocumentText.format" in open_uri
+      and "openInNewTab(target, displayName(target), text, readOnly = rich, image = image)" in open_uri
+      and "ImageDocument(" in MAIN and "image.asImageBitmap()" in MAIN
+      and 'put("image", tab.image)' in (SRC / "TabManifest.kt").read_text(encoding='utf-8'))
 
 # --- First-time CreateDocument save crash & 0-byte prevention ----------
 open_stream = body(MAIN, "private fun openWritableStream(")

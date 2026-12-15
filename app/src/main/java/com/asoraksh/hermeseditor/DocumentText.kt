@@ -9,6 +9,7 @@ import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.StringReader
+import java.nio.charset.Charset
 import java.text.SimpleDateFormat
 import java.util.GregorianCalendar
 import java.util.Locale
@@ -29,17 +30,22 @@ import kotlin.math.roundToLong
  */
 object DocumentText {
 
-    enum class Format { TEXT, DOCX, XLSX, PDF, UNSUPPORTED }
+    enum class Format { TEXT, DOCX, XLSX, PDF, IMAGE, UNSUPPORTED }
 
     /** Raw package ceiling, before extraction. PDFs are often larger than text files. */
-    const val MAX_SOURCE_BYTES: Int = 25 * 1024 * 1024
+    const val MAX_SOURCE_BYTES: Int = 50 * 1024 * 1024
+    const val MAX_PDF_SOURCE_BYTES: Int = 200 * 1024 * 1024
+    const val MAX_IMAGE_SOURCE_BYTES: Int = 80 * 1024 * 1024
 
     /** Extracted text ceiling; the tab budget is 6M characters in total. */
-    const val MAX_TEXT_CHARS: Int = 2_000_000
+    const val MAX_TEXT_CHARS: Int = 4_000_000
 
     private const val MAX_ENTRY_BYTES: Int = 32 * 1024 * 1024
     private const val MAX_PACKAGE_BYTES: Long = 64L * 1024 * 1024
-    private const val MAX_PDF_PAGES: Int = 300
+    private const val MAX_PDF_PAGES: Int = 1000
+
+    /** Bytes inspected for a document type declaration before the XML parse. */
+    private const val PROLOG_LIMIT: Int = 4096
 
     open class DocumentReadException(message: String) : Exception(message)
     class UnsupportedException : DocumentReadException("unsupported document format")
@@ -55,9 +61,10 @@ object DocumentText {
             "docx", "docm" -> return Format.DOCX
             "xlsx", "xlsm" -> return Format.XLSX
             "pdf" -> return Format.PDF
+            "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif" -> return Format.IMAGE
             "txt", "md", "markdown", "text", "csv", "tsv", "log", "json", "xml" -> return Format.TEXT
             "doc", "xls", "ppt", "pptx" -> return Format.UNSUPPORTED
-            "jpg", "jpeg", "png", "gif", "webp", "heic", "mp3", "m4a", "wav", "mp4", "mkv",
+            "mp3", "m4a", "wav", "mp4", "mkv",
             "zip", "gz", "tar", "rar", "7z", "apk", "exe", "so", "bin" -> return Format.UNSUPPORTED
         }
         return when (mime?.lowercase(Locale.US)) {
@@ -69,50 +76,70 @@ object DocumentText {
             "application/msword", "application/vnd.ms-excel",
             "application/vnd.ms-powerpoint",
             "application/vnd.openxmlformats-officedocument.presentationml.presentation" -> Format.UNSUPPORTED
-            // Unknown extensions and octet-stream are ordinary text: refusing
-            // them would regress every README, LICENSE or config.ini that used
-            // to open. Media types are the only unknown family still refused,
-            // because binary pixels/audio would just render as noise.
-            else -> if (mime?.startsWith("image/") == true || mime?.startsWith("audio/") == true ||
-                mime?.startsWith("video/") == true
-            ) Format.UNSUPPORTED else Format.TEXT
+            else -> when {
+                mime == null -> Format.TEXT
+                mime.startsWith("image/", ignoreCase = true) -> Format.IMAGE
+                mime.startsWith("audio/", ignoreCase = true) ||
+                    mime.startsWith("video/", ignoreCase = true) -> Format.UNSUPPORTED
+                // Unknown extensions and octet-stream are ordinary text: refusing
+                // them would regress every README, LICENSE or config.ini that used
+                // to open.
+                else -> Format.TEXT
+            }
         }
     }
 
     fun isRichFormat(format: Format): Boolean =
-        format == Format.DOCX || format == Format.XLSX || format == Format.PDF
+        format == Format.DOCX || format == Format.XLSX || format == Format.PDF || format == Format.IMAGE
 
     fun isRichDocument(name: String?, mime: String?): Boolean = isRichFormat(format(name, mime))
 
     /** A cached rich document needs a real extension so a restart can parse it again. */
     fun cacheName(name: String, mime: String?): String {
+        val known = setOf(".docx", ".docm", ".xlsx", ".xlsm", ".pdf", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic", ".heif")
+        val suffix = name.substringAfterLast('.', "").lowercase(Locale.US)
+        if (known.any { suffix == it.drop(1) }) return name
         val extension = when (format(name, mime)) {
             Format.DOCX -> ".docx"
             Format.XLSX -> ".xlsx"
             Format.PDF -> ".pdf"
+            Format.IMAGE -> when (mime?.lowercase(Locale.US)) {
+                "image/png" -> ".png"
+                "image/webp" -> ".webp"
+                "image/gif" -> ".gif"
+                "image/bmp" -> ".bmp"
+                "image/heic", "image/heif" -> ".heic"
+                else -> ".jpg"
+            }
             else -> return name
         }
         return if (name.endsWith(extension, ignoreCase = true)) name else name + extension
+    }
+
+    fun maxSourceBytes(name: String?, mime: String?): Int = when (format(name, mime)) {
+        Format.PDF -> MAX_PDF_SOURCE_BYTES
+        Format.IMAGE -> MAX_IMAGE_SOURCE_BYTES
+        else -> MAX_SOURCE_BYTES
     }
 
     fun defaultName(mime: String?): String = when (format(null, mime)) {
         Format.DOCX -> "Document.docx"
         Format.XLSX -> "Document.xlsx"
         Format.PDF -> "Document.pdf"
+        Format.IMAGE -> "Image.jpg"
         else -> "Document.txt"
     }
 
     fun extract(file: File, name: String?, mime: String?): String {
-        if (file.length() > MAX_SOURCE_BYTES) throw SourceTooLargeException(MAX_SOURCE_BYTES)
+        val limit = maxSourceBytes(name, mime)
+        if (file.length() > limit) throw SourceTooLargeException(limit)
         return try {
             when (format(name, mime)) {
                 Format.TEXT -> BoundedReader.readText(file)
                 Format.DOCX -> readDocx(file)
                 Format.XLSX -> readXlsx(file)
-                Format.PDF -> {
-                    if (file.length() > MAX_SOURCE_BYTES) throw SourceTooLargeException(MAX_SOURCE_BYTES)
-                    PdfText.extract(file, MAX_TEXT_CHARS, MAX_PDF_PAGES)
-                }
+                Format.PDF -> PdfText.extract(file, MAX_TEXT_CHARS, MAX_PDF_PAGES)
+                Format.IMAGE -> throw UnsupportedException()
                 Format.UNSUPPORTED -> throw UnsupportedException()
             }
         } catch (e: DocumentReadException) {
@@ -219,9 +246,10 @@ object DocumentText {
             val out = BoundedText(MAX_TEXT_CHARS)
             var written = 0
             for ((index, sheet) in workbook.sheets.withIndex()) {
-                val target = relations[sheet.relationId]
-                if (target == null) continue
-                val path = resolveWorkbookTarget(target)
+                // A missing or unparsable relationship table must not hide the
+                // whole workbook: fall back to the conventional sheet path.
+                val path = relations[sheet.relationId]?.let { resolveWorkbookTarget(it) }
+                    ?: "xl/worksheets/sheet${index + 1}.xml"
                 if (zip.getEntry(path) == null) continue
                 if (workbook.sheets.size > 1) {
                     out.newLineIfNeeded()
@@ -530,17 +558,14 @@ object DocumentText {
     }
 
     private fun parseXml(input: InputStream, handler: DefaultHandler) {
-        val buffered = if (input is BufferedInputStream) input else BufferedInputStream(input, 8192)
-        val head = ByteArray(4096)
-        buffered.mark(head.size + 1)
-        val read = buffered.read(head)
-        buffered.reset()
+        val buffered = if (input is BufferedInputStream) input else BufferedInputStream(input, PROLOG_LIMIT + 1)
+        val head = ByteArray(PROLOG_LIMIT)
+        buffered.mark(PROLOG_LIMIT + 1)
         // The platform SAX factory ignores disallow-doctype-decl on some API
         // levels, so refuse a document type declaration before parsing. OOXML
         // never needs one, and this is what stops entity-expansion bombs.
-        if (read > 0 && String(head, 0, read, Charsets.ISO_8859_1).contains("<!DOCTYPE", ignoreCase = true)) {
-            throw UnsupportedException()
-        }
+        rejectDoctype(buffered, head)
+        buffered.reset()
         val factory = SAXParserFactory.newInstance()
         factory.isNamespaceAware = true
         runCatching { factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
@@ -550,6 +575,78 @@ object DocumentText {
         reader.contentHandler = handler
         reader.entityResolver = org.xml.sax.EntityResolver { _, _ -> InputSource(StringReader("")) }
         reader.parse(InputSource(buffered))
+    }
+
+    /**
+     * Rejects an XML document type declaration by walking the prolog: comments,
+     * processing instructions and whitespace are skipped, and the first real
+     * markup token decides. A DTD can only live in the prolog, so this cannot be
+     * bypassed with UTF-16, leading padding, or a short stream read — and it does
+     * not false-positive on "<!DOCTYPE" appearing inside document text.
+     */
+    private fun rejectDoctype(buffered: BufferedInputStream, head: ByteArray) {
+        var read = 0
+        while (read < head.size) {
+            val n = buffered.read(head, read, head.size - read)
+            if (n <= 0) break
+            read += n
+        }
+        if (read <= 0) return
+        val text = decodeHead(head, read)
+        var i = 0
+        while (i < text.length) {
+            while (i < text.length && text[i].isWhitespace()) i++
+            if (i >= text.length) break
+            if (text[i] != '<') throw UnsupportedException()
+            if (text.startsWith("<?", i)) {
+                val end = text.indexOf("?>", i + 2)
+                if (end < 0) throw UnsupportedException()
+                i = end + 2
+                continue
+            }
+            if (text.startsWith("<!--", i)) {
+                val end = text.indexOf("-->", i + 4)
+                if (end < 0) throw UnsupportedException()
+                i = end + 3
+                continue
+            }
+            if (text.regionMatches(i, "<!DOCTYPE", 0, 9, ignoreCase = true)) {
+                throw UnsupportedException()
+            }
+            // Any other markup declaration (<!ELEMENT ...>, <!ENTITY ...>) is
+            // equally outside OOXML; a real element starts the root and is safe.
+            if (text.startsWith("<!", i)) throw UnsupportedException()
+            return
+        }
+        // The prolog outlived the scan window: not a document we accept.
+        throw UnsupportedException()
+    }
+
+    private fun decodeHead(bytes: ByteArray, length: Int): String {
+        val start: Int
+        val charset: Charset
+        when {
+            length >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte() -> {
+                start = 3; charset = Charsets.UTF_8
+            }
+            length >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() -> {
+                start = 2; charset = Charsets.UTF_16LE
+            }
+            length >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte() -> {
+                start = 2; charset = Charsets.UTF_16BE
+            }
+            // UTF-16 without a BOM: "<\0" or "\0<" gives it away.
+            length >= 2 && bytes[0] == 0.toByte() -> {
+                start = 0; charset = Charsets.UTF_16BE
+            }
+            length >= 2 && bytes[1] == 0.toByte() -> {
+                start = 0; charset = Charsets.UTF_16LE
+            }
+            else -> {
+                start = 0; charset = Charsets.ISO_8859_1
+            }
+        }
+        return String(bytes, start, length - start, charset)
     }
 
     private class BoundedInputStream(
@@ -570,7 +667,12 @@ object DocumentText {
         }
 
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-            val allowed = budget?.let { budget.remaining.coerceAtMost(length.toLong()).toInt() } ?: length
+            if (length == 0) return 0
+            val allowed = budget?.let { b ->
+                // One extra byte so exhaustion is detected on the next read
+                // instead of failing an exactly-full final read.
+                b.remaining.coerceAtMost(length.toLong() + 1).toInt()
+            } ?: length
             if (allowed <= 0) throw SourceTooLargeException(MAX_PACKAGE_BYTES.toInt())
             val read = super.read(buffer, offset, allowed)
             if (read > 0) {
@@ -579,6 +681,18 @@ object DocumentText {
                 charge(read)
             }
             return read
+        }
+
+        override fun skip(byteCount: Long): Long {
+            var skipped = 0L
+            val scratch = ByteArray(8192)
+            while (skipped < byteCount) {
+                val want = minOf(byteCount - skipped, scratch.size.toLong()).toInt()
+                val read = read(scratch, 0, want)
+                if (read <= 0) break
+                skipped += read
+            }
+            return skipped
         }
 
         private fun charge(bytes: Int) {

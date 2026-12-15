@@ -55,6 +55,9 @@ class TabState(val id: String) {
 
     /** Word/Excel/PDF text: the original file is a source, never a save target. */
     var readOnly: Boolean by mutableStateOf(false)
+
+    /** Set for a picture tab: the editor surface shows the image, not text. */
+    var imageUri: String? by mutableStateOf(null)
     var mdPreview: Boolean by mutableStateOf(false)
     var docRtl: Boolean by mutableStateOf(false)
 
@@ -99,6 +102,7 @@ class TabState(val id: String) {
         docRtl = docRtl,
         scrollY = scrollY,
         readOnly = readOnly,
+        image = imageUri != null,
     )
 }
 
@@ -462,6 +466,10 @@ class EditorViewModel : ViewModel() {
             tab.docRtl = record.docRtl
             tab.scrollY = record.scrollY
             tab.readOnly = record.readOnly
+            if (record.image) {
+                tab.imageUri = record.uri
+                tab.hydrated = true
+            }
             _tabs.add(tab)
         }
         if (_tabs.isEmpty()) {
@@ -491,6 +499,10 @@ class EditorViewModel : ViewModel() {
      */
     private fun hydrate(tab: TabState) {
         if (tab.hydrated || tab.loading) return
+        if (tab.imageUri != null) {
+            tab.hydrated = true
+            return
+        }
         tab.loading = true
         val token = ++tab.loadToken
         scope.launch {
@@ -550,7 +562,7 @@ class EditorViewModel : ViewModel() {
      * the target afterwards is how an opened file used to land in -- and wipe --
      * whichever tab happened to be active when the read finished.
      */
-    fun setDocument(tabId: String, uri: Uri?, newTitle: String, text: String, readOnly: Boolean = false) {
+    fun setDocument(tabId: String, uri: Uri?, newTitle: String, text: String, readOnly: Boolean = false, image: Boolean = false) {
         val tab = _tabs.firstOrNull { it.id == tabId } ?: return
         retireDraft(tab)
         tab.loadToken++
@@ -562,6 +574,7 @@ class EditorViewModel : ViewModel() {
         tab.charCount = text.length
         tab.isDirty = false
         tab.readOnly = readOnly
+        tab.imageUri = if (image) uri?.toString() else null
         tab.hydrated = true
         tab.fresh = true
         tab.forceSourceMode = false
@@ -584,7 +597,7 @@ class EditorViewModel : ViewModel() {
      * Returns the new tab id, or null when the tab budget refuses another tab
      * (the caller then leaves both the strip and the file untouched).
      */
-    fun openInNewTab(uri: Uri?, newTitle: String, text: String, readOnly: Boolean = false): String? {
+    fun openInNewTab(uri: Uri?, newTitle: String, text: String, readOnly: Boolean = false, image: Boolean = false): String? {
         if (!TabBudget.canAccept(records(), text.length)) return null
         val tab = TabState(nextId())
         tab.hydrated = true
@@ -592,7 +605,7 @@ class EditorViewModel : ViewModel() {
         _tabs.add(tab)
         activeTabId = tab.id
         home = false
-        setDocument(tab.id, uri, newTitle, text, readOnly)
+        setDocument(tab.id, uri, newTitle, text, readOnly, image)
         return tab.id
     }
 
@@ -628,6 +641,7 @@ class EditorViewModel : ViewModel() {
      */
     suspend fun awaitTextOf(tabId: String): String? {
         val tab = _tabs.firstOrNull { it.id == tabId } ?: return null
+        if (tab.imageUri != null) return ""
         if (tab.hydrated) return tab.editor.text
         val draft = withContext(Dispatchers.IO) { readDraft(tab) }
         if (!_tabs.contains(tab)) return null
@@ -673,9 +687,15 @@ class EditorViewModel : ViewModel() {
         // next tab to take that id adopted the text.
         if (_tabs.isEmpty()) return
         val tab = activeTab
-        // The field is readOnly, but accessibility/paste paths can still call
-        // this; extracted Word/Excel/PDF text must never become editable state.
-        if (tab.readOnly) return
+        // The field is readOnly, but Compose still delivers cursor and selection
+        // moves (and accessibility/paste paths can call this). Extracted
+        // Word/Excel/PDF text must never become editable state, but dropping
+        // every callback freezes selection and breaks copy — so accept a
+        // selection-only update and reject any real text mutation.
+        if (tab.readOnly) {
+            if (newValue.text == tab.editor.text) tab.editor = newValue
+            return
+        }
         val changed = newValue.text != tab.editor.text
         tab.history.record(snapshotOf(tab), of(newValue), android.os.SystemClock.uptimeMillis(), allowCoalescing = allowCoalescing)
         historyTick++
