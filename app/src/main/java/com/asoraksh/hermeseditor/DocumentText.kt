@@ -668,11 +668,9 @@ object DocumentText {
 
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
             if (length == 0) return 0
-            val allowed = budget?.let { b ->
-                // One extra byte so exhaustion is detected on the next read
-                // instead of failing an exactly-full final read.
-                b.remaining.coerceAtMost(length.toLong() + 1).toInt()
-            } ?: length
+            // Never ask the underlying stream for more than the caller's own
+            // length: writing a byte past its window corrupts the caller's array.
+            val allowed = budget?.let { b -> b.remaining.coerceAtMost(length.toLong()).toInt() } ?: length
             if (allowed <= 0) throw SourceTooLargeException(MAX_PACKAGE_BYTES.toInt())
             val read = super.read(buffer, offset, allowed)
             if (read > 0) {
