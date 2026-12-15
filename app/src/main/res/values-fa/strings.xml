@@ -21,6 +21,12 @@
     <string name="discard_clear">این کار ویرایشگر را پاک می‌کند. آخرین فایل ذخیره‌شده شما تغییر نمی‌کند.</string>
     <string name="err_open">فایل باز نشد</string>
     <string name="err_file_too_large">فایل بزرگ‌تر از ۵ مگابایت است</string>
+    <string name="err_doc_unsupported">این نوع سند پشتیبانی نمی‌شود</string>
+    <string name="err_doc_encrypted">این سند رمزگذاری شده و باز نمی‌شود</string>
+    <string name="err_doc_empty">متنی برای نمایش در این سند پیدا نشد</string>
+    <string name="err_doc_too_large">سند برای نمایش در ویرایشگر بزرگ است</string>
+    <string name="err_doc_save_target">برای این سند یک فایل ‎.txt یا ‎.md انتخاب کنید</string>
+    <string name="read_only_document">متن سند فقط‌خواندنی است. ذخیره یک فایل متنی جدید می‌سازد.</string>
     <string name="err_read_only_save_as">فایل فقط‌خواندنی است، ذخیره به‌عنوان بزنید</string>
     <string name="hint">شروع به نوشتن…</string>
     <string name="dir_menu">جهت متن</string>

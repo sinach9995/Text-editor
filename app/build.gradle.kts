@@ -12,8 +12,8 @@ android {
         applicationId = "com.asoraksh.hermeseditor"
         minSdk = 23
         targetSdk = 35
-        versionCode = 17
-        versionName = "1.7.1"
+        versionCode = 19
+        versionName = "1.9.0"
     }
 
     signingConfigs {
@@ -38,6 +38,16 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    testOptions {
+        unitTests.all {
+            it.testLogging {
+                exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+                showStackTraces = true
+                showCauses = true
+            }
+        }
+    }
+
     kotlinOptions {
         jvmTarget = "17"
     }
@@ -60,6 +70,9 @@ dependencies {
     implementation("org.commonmark:commonmark-ext-gfm-strikethrough:0.30.0")
     implementation("org.commonmark:commonmark-ext-gfm-tables:0.30.0")
     implementation("org.commonmark:commonmark-ext-task-list-items:0.30.0")
+    // Pure-Java PDF text extraction; the only new runtime dependency, chosen over
+    // PdfRenderer because it also works below API 21 and gives selectable text.
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     // JVM unit tests. org.json is a stub in android.jar unit tests, so the real

@@ -31,6 +31,12 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.geometry.Offset
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -70,6 +76,22 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.core.view.WindowCompat
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        /**
+         * SAF filters are MIME based, so the vendor types are listed explicitly:
+         * a picker that only answers text types never shows a .docx or .pdf.
+         */
+        private val DOCUMENT_MIME_TYPES = arrayOf(
+            "text/plain", "text/markdown", "text/*",
+            "application/pdf",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/vnd.ms-word.document.macroenabled.12",
+            "application/vnd.ms-excel.sheet.macroenabled.12",
+            "image/*",
+        )
+    }
+
     private val prefs by lazy { getSharedPreferences("hermes_editor", MODE_PRIVATE) }
 
     // One source of truth shared by the Activity-level result callbacks and
@@ -94,6 +116,58 @@ class MainActivity : ComponentActivity() {
     private fun openInputStreamFor(uri: Uri): java.io.InputStream? =
         if (uri.scheme == "file") ownedImportFile(uri)?.let { java.io.FileInputStream(it) }
         else contentResolver.openInputStream(uri)
+
+    @Volatile
+    private var pdfInitialized = false
+
+    private fun ensurePdfInitialized() {
+        if (pdfInitialized) return
+        synchronized(this) {
+            if (!pdfInitialized) {
+                PdfText.initialize(this)
+                pdfInitialized = true
+            }
+        }
+    }
+
+    /** Removes parse scratch files an earlier crash left in the cache directory. */
+    private fun sweepScratchFiles() {
+        runCatching {
+            cacheDir.listFiles()?.forEach { file ->
+                val stale = file.name.startsWith("hermes-doc-") ||
+                    (file.name.startsWith("PDFBox") && file.name.endsWith(".tmp"))
+                if (stale && System.currentTimeMillis() - file.lastModified() > 60_000L) file.delete()
+            }
+        }
+    }
+
+    /**
+     * Reads a text file or extracts the readable text of a Word, Excel or PDF
+     * document. Rich documents are parsed from an app-private copy so the
+     * original is never opened for writing.
+     */
+    private fun readDocumentText(uri: Uri, name: String): String {
+        val mime = runCatching { contentResolver.getType(uri) }.getOrNull()
+        val format = DocumentText.format(name, mime)
+        if (format == DocumentText.Format.TEXT) {
+            return openInputStreamFor(uri)?.let { BoundedReader.readText(it) }
+                ?: throw java.io.IOException("Could not open input stream")
+        }
+        if (format == DocumentText.Format.UNSUPPORTED) throw DocumentText.UnsupportedException()
+        if (format == DocumentText.Format.PDF) ensurePdfInitialized()
+        ownedImportFile(uri)?.let { return DocumentText.extract(it, name, mime) }
+        // The suffix comes from a provider-supplied display name, so keep only
+        // characters File.createTempFile accepts.
+        val suffix = name.substringAfterLast('.', "bin").filter { it.isLetterOrDigit() }.take(8).ifEmpty { "bin" }
+        val temp = File.createTempFile("hermes-doc-", ".$suffix", cacheDir)
+        try {
+            val input = openInputStreamFor(uri) ?: throw java.io.IOException("Could not open input stream")
+            ImportedFiles.copyAtomic(temp, input, DocumentText.maxSourceBytes(name, mime))
+            return DocumentText.extract(temp, name, mime)
+        } finally {
+            runCatching { temp.delete() }
+        }
+    }
 
     private fun openWritableStream(uri: Uri): java.io.OutputStream {
         var lastError: Throwable? = null
@@ -214,11 +288,24 @@ class MainActivity : ComponentActivity() {
      * (such as Telegram/external shares) are copied to app-private storage so
      * they reopen cleanly after both apps close.
      */
+    /** Keys whose read is already running, so a double tap cannot open two tabs. */
+    private val inFlightOpens: MutableSet<String> =
+        java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<String, Boolean>())
+
     private fun openUri(source: Uri, fromRecent: Boolean = false) {
-        val persistedRead = takePersistablePermissions(source)
         val key = documentKey(source)
+        if (!inFlightOpens.add(key)) return
+        val persistedRead = takePersistablePermissions(source)
         val sourceName = displayName(source)
-        val cachedFile = if (!persistedRead) ImportedFiles.targetFile(importsDir, key, sourceName) else null
+        val mime = runCatching { contentResolver.getType(source) }.getOrNull()
+        val rich = DocumentText.isRichDocument(sourceName, mime)
+        val image = DocumentText.format(sourceName, mime) == DocumentText.Format.IMAGE
+        val cacheName = if (rich) DocumentText.cacheName(sourceName, mime) else sourceName
+        val cacheLimit = DocumentText.maxSourceBytes(sourceName, mime)
+        // A picture is displayed from its bytes, and a grant can be revoked
+        // later, so an image is always kept in app-private storage even when the
+        // provider granted persistent access.
+        val cachedFile = if (image || !persistedRead) ImportedFiles.targetFile(importsDir, key, cacheName) else null
         val cachedUri = cachedFile?.let { Uri.fromFile(it) }
         // An already-open file is jumped to, never opened twice: two tabs on one
         // file would save over each other with stale text.
@@ -226,6 +313,7 @@ class MainActivity : ComponentActivity() {
             tab.uri?.let { it == source || (cachedUri != null && it == cachedUri) || documentKey(it) == key } == true
         }
         if (existing != null) {
+            inFlightOpens.remove(key)
             vm.switchTab(existing.id)
             return
         }
@@ -233,36 +321,64 @@ class MainActivity : ComponentActivity() {
         // gets a tab of its own once it has been read, so a tab switch during the
         // read cannot matter at all.
         lifecycleScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching { openInputStreamFor(source)?.let { BoundedReader.readText(it) } }
+            var createdCache = false
+            val result = withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
+                runCatching {
+                    if (cachedFile != null && cachedUri != null) {
+                        if (image) {
+                            val input = openInputStreamFor(source)
+                                ?: throw java.io.IOException("Could not open input stream")
+                            ImportedFiles.copyAtomic(cachedFile, input, cacheLimit)
+                            createdCache = true
+                            cachedUri to ""
+                        } else if (rich) {
+                            // Keep the original bytes, not decoded text: a cached
+                            // .docx/.pdf must still be parseable after a restart.
+                            val input = openInputStreamFor(source)
+                                ?: throw java.io.IOException("Could not open input stream")
+                            ImportedFiles.copyAtomic(cachedFile, input, cacheLimit)
+                            createdCache = true
+                            cachedUri to readDocumentText(cachedUri, cacheName)
+                        } else {
+                            val text = readDocumentText(source, sourceName)
+                            ImportedFiles.writeAtomic(cachedFile, text)
+                            createdCache = true
+                            cachedUri to text
+                        }
+                    } else {
+                        source to if (image) "" else readDocumentText(source, sourceName)
+                    }
+                }
             }
-            val text = result.getOrNull()
-            when {
-                result.exceptionOrNull() is BoundedReader.TooLargeException ->
-                    notifyMessage(getString(R.string.err_file_too_large))
-                // Leave every buffer untouched; an empty tab here would be an
-                // empty tab the user never asked for.
-                text == null -> {
-                    notifyMessage(getString(R.string.err_open))
-                    // A row that cannot be read any more fails on every tap;
-                    // forget it instead of leaving a dead entry on the list.
-                    if (fromRecent) forgetRecent(RecentFile(source.toString(), sourceName))
-                }
-                else -> {
-                    val target = if (cachedFile != null) {
-                        withContext(Dispatchers.IO) {
-                            runCatching { ImportedFiles.writeAtomic(cachedFile, text); cachedUri }.getOrNull()
-                        } ?: source
-                    } else {
-                        source
-                    }
-                    if (vm.openInNewTab(target, displayName(target), text) == null) {
-                        if (cachedUri != null && target == cachedUri) releasePermission(target)
-                        notifyMessage(getString(if (vm.tabs.size >= TabBudget.MAX_TABS) R.string.tab_limit_reached else R.string.tab_memory_reached))
-                    } else {
-                        rememberRecent(target, displayName(target))
+            val opened = result.getOrNull()
+            inFlightOpens.remove(key)
+            if (opened == null) {
+                if (createdCache) cachedFile?.let { ImportedFiles.delete(it) }
+                when (val failure = result.exceptionOrNull()) {
+                    is DocumentText.UnsupportedException -> notifyMessage(getString(R.string.err_doc_unsupported))
+                    is DocumentText.EncryptedException -> notifyMessage(getString(R.string.err_doc_encrypted))
+                    is DocumentText.EmptyException -> notifyMessage(getString(R.string.err_doc_empty))
+                    is DocumentText.SourceTooLargeException,
+                    is DocumentText.TextTooLargeException,
+                    is DocumentText.PageLimitException -> notifyMessage(getString(R.string.err_doc_too_large))
+                    is BoundedReader.TooLargeException ->
+                        notifyMessage(getString(if (rich) R.string.err_doc_too_large else R.string.err_file_too_large))
+                    else -> {
+                        notifyMessage(getString(R.string.err_open))
+                        // A row that cannot be read any more fails on every tap;
+                        // forget it instead of leaving a dead entry on the list.
+                        if (fromRecent) forgetRecent(RecentFile(source.toString(), sourceName))
                     }
                 }
+                return@launch
+            }
+            val (target, text) = opened
+            if (vm.openInNewTab(target, displayName(target), text, readOnly = rich, image = image) == null) {
+                if (cachedUri != null && target == cachedUri) releasePermission(target)
+                notifyMessage(getString(if (vm.tabs.size >= TabBudget.MAX_TABS) R.string.tab_limit_reached else R.string.tab_memory_reached))
+            } else {
+                rememberRecent(target, displayName(target))
+                if (rich) notifyMessage(getString(R.string.read_only_document))
             }
         }
     }
@@ -286,7 +402,10 @@ class MainActivity : ComponentActivity() {
      */
     private fun documentKey(uri: Uri): String = runCatching {
         if (android.provider.DocumentsContract.isDocumentUri(this, uri)) {
-            android.provider.DocumentsContract.getDocumentId(uri)
+            // A document id is only unique inside its provider. Without the
+            // authority two providers that both call a file "1" share a tab and
+            // an import-cache path.
+            "${uri.authority}:${android.provider.DocumentsContract.getDocumentId(uri)}"
         } else null
     }.getOrNull() ?: uri.toString()
     private var pendingSaveTabId: String? = null
@@ -301,6 +420,18 @@ class MainActivity : ComponentActivity() {
     private val exportDocument = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         val target = uri ?: run { pendingSaveTabId = null; return@registerForActivityResult }
         val tabId = takeSaveTabId()
+        // Export writes plain text; a rich document or a picture must never be
+        // its target.
+        val targetFormat = DocumentText.format(
+            displayName(target),
+            runCatching { contentResolver.getType(target) }.getOrNull(),
+        )
+        val exportTab = vm.tabs.firstOrNull { it.id == tabId }
+        if (DocumentText.isRichFormat(targetFormat) || exportTab?.imageUri != null || exportTab?.readOnly == true) {
+            notifyMessage(getString(R.string.err_doc_save_target))
+            lifecycleScope.launch(Dispatchers.IO) { cleanupEmptyCreatedDocument(target) }
+            return@registerForActivityResult
+        }
         lifecycleScope.launch {
             val raw = vm.awaitTextOf(tabId) ?: run {
                 withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
@@ -350,6 +481,7 @@ class MainActivity : ComponentActivity() {
         // can release it, only the tab model knows when the last reference goes.
         vm.onReleaseUriPermission = ::releasePermission
         pendingSaveTabId = savedInstanceState?.getString("pending_save_tab_id")
+        sweepScratchFiles()
 
         // A replayed launch intent must NOT overwrite unsaved edits on a
         // recreation (rotation, language switch, process death). Only a truly
@@ -389,10 +521,13 @@ class MainActivity : ComponentActivity() {
             legacyDraft = legacyDraft,
             lastUri = legacy?.first,
             lastTitle = legacy?.second,
-        ) { uri ->
-            // Bounded, like every other read path: a 40 MB remembered file must
-            // not kill the process before the first frame.
-            openInputStreamFor(uri)?.let { BoundedReader.readText(it) }
+        ) { uri, name ->
+            // Restored tabs can be plain text or an extracted Word/Excel/PDF
+            // copy; both go through the same bounded reader. The provider wins,
+            // but a nameless URI must not overwrite the title the tab already
+            // carries — a rich document would then be read as plain text.
+            val resolved = displayNameOrNull(uri)?.takeIf { it.isNotBlank() } ?: name
+            readDocumentText(uri, resolved)
         }
     }
 
@@ -422,6 +557,31 @@ class MainActivity : ComponentActivity() {
 
     private fun writeTabToUri(uri: Uri, saveAs: Boolean) {
         val tabId = takeSaveTabId()
+        val tab = vm.tabs.firstOrNull { it.id == tabId }
+        if (tab?.imageUri != null) {
+            notifyMessage(getString(R.string.read_only_document))
+            return
+        }
+        // The UI already routes Save to Save As, but a stale button, a restore,
+        // or a Save As target that is itself a .docx/.pdf must not be written
+        // with plain text. A rich document is a source, never a destination —
+        // for any tab, not only a read-only one.
+        val targetFormat = DocumentText.format(
+            displayName(uri),
+            runCatching { contentResolver.getType(uri) }.getOrNull(),
+        )
+        if (DocumentText.isRichFormat(targetFormat)) {
+            notifyMessage(getString(R.string.err_doc_save_target))
+            lifecycleScope.launch(Dispatchers.IO) { cleanupEmptyCreatedDocument(uri) }
+            return
+        }
+        if (tab?.readOnly == true) {
+            val sameSource = tab.uri?.let { documentKey(it) == documentKey(uri) } == true
+            if (!saveAs || sameSource) {
+                notifyMessage(getString(R.string.err_doc_save_target))
+                return
+            }
+        }
         takePersistablePermissions(uri)
         lifecycleScope.launch {
             val draft = vm.awaitTextOf(tabId) ?: run {
@@ -474,7 +634,11 @@ class MainActivity : ComponentActivity() {
         saveAsFallback.trySend(Unit)
     }
     private fun baseName(title: String) = title.substringBeforeLast('.', title).ifBlank { "document" }
-    private fun displayName(uri: Uri): String {
+    private fun displayName(uri: Uri): String =
+        displayNameOrNull(uri) ?: DocumentText.defaultName(runCatching { contentResolver.getType(uri) }.getOrNull())
+
+    /** The provider's own name for a URI, or null when it cannot supply one. */
+    private fun displayNameOrNull(uri: Uri): String? {
         try {
             contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
                 if (cursor.moveToFirst()) {
@@ -487,7 +651,8 @@ class MainActivity : ComponentActivity() {
             }
         } catch (_: Exception) { }
         val fallback = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
-        return if (fallback != null && !fallback.startsWith("msf:") && !fallback.contains(":")) fallback else "Document.txt"
+        if (fallback != null && !fallback.startsWith("msf:") && !fallback.contains(":")) return fallback
+        return null
     }
 
     private fun openLink(url: String) {
@@ -630,6 +795,8 @@ class MainActivity : ComponentActivity() {
         var dirSession by remember { mutableStateOf(0) }
         val docRtl by vm::docRtl
         val mdPreview by vm::mdPreview
+        val readOnlyDocument by vm::readOnly
+        val imageDocument = vm.activeTab.imageUri != null
         fun captureAnchor(screen: Offset): DocumentAnchor = if (mdPreview)
             previewAnchors.capture(previewScroll.value + screen.y - previewTop, screen.y)
         else sourceAnchor(screen)
@@ -941,7 +1108,7 @@ class MainActivity : ComponentActivity() {
         MaterialTheme(colorScheme = colors) {
             val showingRecent = vm.home && !showOnboarding
             val versionName = remember {
-                try { packageManager.getPackageInfo(packageName, 0).versionName ?: "1.7.1" } catch (_: Exception) { "1.7.1" }
+                try { packageManager.getPackageInfo(packageName, 0).versionName ?: "1.9.0" } catch (_: Exception) { "1.9.0" }
             }
             BackHandler {
                 when {
@@ -1025,16 +1192,24 @@ class MainActivity : ComponentActivity() {
                         .pointerInput(Unit) {
                             detectTapGestures {
                                 editorFocus.requestFocus()
-                                keyboardController?.show()
+                                if (!readOnlyDocument) keyboardController?.show()
                             }
                         }
                         .verticalScroll(editorScroll).padding(horizontal = 20.dp)
                         // Room for the corner buttons: 5 stacked dots when closed,
                         // 1 compact horizontal row when the keyboard is open.
                         .padding(top = topPad, bottom = if (imeBottom == 0) 280.dp else 70.dp)) {
+                    val imageUri = vm.activeTab.imageUri
+                    if (imageUri != null) {
+                        ImageDocument(
+                            uri = Uri.parse(imageUri),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
                     BasicTextField(
                         value = editor,
                         enabled = !vm.home,
+                        readOnly = readOnlyDocument,
                         onValueChange = { newValue ->
                             vm.onTextChanged(newValue, allowCoalescing = !pastedEdit)
                             pastedEdit = false
@@ -1095,6 +1270,7 @@ class MainActivity : ComponentActivity() {
                     )
                     }
                     }
+                    }
                 }
                 val activeScroll = if (isMarkdownName(title) && mdPreview) previewScroll else editorScroll
                 if (!vm.home && vm.tabs.isNotEmpty() && viewportHeight > 0 && activeScroll.maxValue > 0) {
@@ -1118,12 +1294,26 @@ class MainActivity : ComponentActivity() {
                         showDocuments = imeBottom == 0,
                         canUndo = historyTick >= 0 && history.canUndo,
                         canRedo = historyTick >= 0 && history.canRedo,
-                        onSave = { vm.documentUri?.let { pendingSaveTabId = vm.activeTabId; saveToUri(it) } ?: run { showFormatChoice = true } },
-                        onSaveAs = { history.breakCoalescing(); showFormatChoice = true },
-                        onExport = { pendingSaveTabId = vm.activeTabId; launchSaf(R.string.save_failed) { exportDocument.launch(baseName(title) + ".txt") } },
+                        onSave = {
+                            // A tab showing text extracted from Word/Excel/PDF:
+                            // Save must never write that text over the original.
+                            if (imageDocument) {
+                                notifyMessage(getString(R.string.read_only_document))
+                            } else if (readOnlyDocument) {
+                                history.breakCoalescing(); showFormatChoice = true
+                            } else vm.documentUri?.let { pendingSaveTabId = vm.activeTabId; saveToUri(it) } ?: run { showFormatChoice = true }
+                        },
+                        onSaveAs = {
+                            if (imageDocument) notifyMessage(getString(R.string.read_only_document))
+                            else { history.breakCoalescing(); showFormatChoice = true }
+                        },
+                        onExport = {
+                            if (imageDocument) notifyMessage(getString(R.string.read_only_document))
+                            else { pendingSaveTabId = vm.activeTabId; launchSaf(R.string.save_failed) { exportDocument.launch(baseName(title) + ".txt") } }
+                        },
                         onNew = { newFile(false) },
                         onNewMarkdown = { newFile(true) },
-                        onOpen = { launchSaf(R.string.err_open) { openDocument.launch(arrayOf("text/plain", "text/markdown", "text/*")) } },
+                        onOpen = { launchSaf(R.string.err_open) { openDocument.launch(DOCUMENT_MIME_TYPES) } },
                         undo = { vm.undo() },
                         redo = { vm.redo() },
                     )
@@ -1149,7 +1339,7 @@ class MainActivity : ComponentActivity() {
                     files = recentList(),
                     openUris = vm.tabs.mapNotNull { it.uri?.toString() }.toSet(),
                     onNew = { newFile(false) },
-                    onOpen = { launchSaf(R.string.err_open) { openDocument.launch(arrayOf("text/plain", "text/markdown", "text/*")) } },
+                    onOpen = { launchSaf(R.string.err_open) { openDocument.launch(DOCUMENT_MIME_TYPES) } },
                     onFile = { openRecent(it) },
                     onForget = ::forgetRecent,
                     modifier = Modifier.fillMaxSize().padding(innerPadding),
@@ -1216,6 +1406,58 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    @Composable
+    private fun ImageDocument(uri: Uri, modifier: Modifier = Modifier) {
+        val context = LocalContext.current
+        var bitmap by remember(uri) { mutableStateOf<Bitmap?>(null) }
+        var failed by remember(uri) { mutableStateOf(false) }
+        LaunchedEffect(uri) {
+            val loaded = withContext(Dispatchers.IO) { decodeImage(context, uri) }
+            bitmap = loaded
+            failed = loaded == null
+        }
+        Box(modifier, contentAlignment = Alignment.Center) {
+            val image = bitmap
+            when {
+                image != null -> Image(
+                    bitmap = image.asImageBitmap(),
+                    contentDescription = null,
+                    // The tab body scrolls, so the height must come from the
+                    // picture's own ratio rather than from a fill it cannot get.
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(image.width.toFloat() / image.height.toFloat()),
+                    contentScale = ContentScale.Fit,
+                )
+                failed -> Text(
+                    stringResource(R.string.err_doc_unsupported),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                else -> CircularProgressIndicator()
+            }
+        }
+    }
+
+    private fun decodeImage(context: Context, uri: Uri): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        openImageStream(context, uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / sample > 2400 || bounds.outHeight / sample > 2400) sample *= 2
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        return openImageStream(context, uri)?.use { BitmapFactory.decodeStream(it, null, options) }
+    }
+
+    private fun openImageStream(context: Context, uri: Uri): java.io.InputStream? =
+        if (uri.scheme == "file") {
+            uri.path?.let { runCatching { File(it).inputStream() }.getOrNull() }
+        } else {
+            runCatching { context.contentResolver.openInputStream(uri) }.getOrNull()
+        }
 
     @Composable
     private fun dirOption(label: String, selected: Boolean, onSelect: () -> Unit) {
