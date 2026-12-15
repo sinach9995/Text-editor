@@ -230,7 +230,7 @@ check("Recent lists files, not folders", "files: List<RecentFile>" in RECENT and
 check("Recent marks the files that are open right now", "in openUris" in RECENT or "file.uri in openUris" in RECENT)
 check("the history is stored, capped and de-duplicated",
       bool(RECENT_STORE) and "LIMIT = 12" in RECENT_STORE and "if (item.uri == uri) continue" in RECENT_STORE)
-check("opening a file records it", "rememberRecent(target, displayName(target))" in MAIN)
+check("opening a file records it", "rememberRecent(target, title)" in MAIN or "rememberRecent(target, displayName(target))" in MAIN)
 check("a recent file that is already open is jumped to, not reopened twice",
       "vm.tabs.firstOrNull { it.uri?.toString() == file.uri }" in MAIN)
 check("closing the last tab lands on Recent, it does not open a blank one",
@@ -293,8 +293,8 @@ check("Help dialog aligns system bar icon appearance with light/dark theme",
       and "isAppearanceLightStatusBars" in MAIN)
 
 # --- Version + CI ---------------------------------------------------------
-check("versionName is 1.9.0", 'versionName = "1.9.0"' in GRADLE)
-check("versionCode was bumped to 19", "versionCode = 19" in GRADLE)
+check("versionName is 1.9.1", 'versionName = "1.9.1"' in GRADLE)
+check("versionCode was bumped to 20", "versionCode = 20" in GRADLE)
 check("JVM unit tests are declared", 'testImplementation("junit:junit' in GRADLE)
 check("CI runs the JVM unit tests", "testDebugUnitTest" in WORKFLOW)
 check("JVM tests cover codec, reader, history, and anchors",

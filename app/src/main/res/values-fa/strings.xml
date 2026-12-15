@@ -26,7 +26,15 @@
     <string name="err_doc_empty">متنی برای نمایش در این سند پیدا نشد</string>
     <string name="err_doc_too_large">سند برای نمایش در ویرایشگر بزرگ است</string>
     <string name="err_doc_save_target">برای این سند یک فایل ‎.txt یا ‎.md انتخاب کنید</string>
-    <string name="read_only_document">متن سند فقط‌خواندنی است. ذخیره یک فایل متنی جدید می‌سازد.</string>
+    <string name="read_only_document">این سند فقط‌خواندنی باز می‌شود. فایل اصلی هرگز تغییر نمی‌کند.</string>
+    <plurals name="pdf_page_count">
+        <item quantity="one">%1$d صفحه</item>
+        <item quantity="other">%1$d صفحه</item>
+    </plurals>
+    <plurals name="sheet_rows">
+        <item quantity="one">%1$d سطر</item>
+        <item quantity="other">%1$d سطر</item>
+    </plurals>
     <string name="err_read_only_save_as">فایل فقط‌خواندنی است، ذخیره به‌عنوان بزنید</string>
     <string name="hint">شروع به نوشتن…</string>
     <string name="dir_menu">جهت متن</string>

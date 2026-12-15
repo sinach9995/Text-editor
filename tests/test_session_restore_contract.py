@@ -136,7 +136,7 @@ check("attachDraft keeps the v1.5 signature", "fun attachDraft(recoveryFile: Fil
 check("setDocument invalidates an in-flight hydrate", "tab.loadToken++" in set_doc)
 check("an incoming file opens beside the open documents, not over them",
       "openIncoming(uri)" in MAIN and "pendingIncoming" not in MAIN
-      and "vm.openInNewTab(target, displayName(target), text, readOnly = rich, image = image)" in open_uri)
+      and "vm.openInNewTab(target, title, text, readOnly = view != null, view = view)" in open_uri)
 
 # --- Grants ---------------------------------------------------------------
 check("writeTabToUri persists the grant and backs both Save and Save As",
@@ -214,7 +214,7 @@ check("document operations take the tab id instead of resolving activeTab",
       "fun setDocument(tabId: String" in VM and "fun setDocumentUri(tabId: String" in VM
       and "fun renameTitle(tabId: String" in VM)
 check("open paths add a tab instead of replacing the active one",
-      "vm.openInNewTab(target, displayName(target), text, readOnly = rich, image = image)" in open_uri
+      "vm.openInNewTab(target, title, text, readOnly = view != null, view = view)" in open_uri
       and "vm.setDocument(tabId" not in open_uri
       and "vm.setDocument(tabId" not in open_doc and "vm.setDocument(tabId" not in open_in)
 check("a share on cold start rebuilds the tab strip before it is applied",
@@ -242,13 +242,20 @@ check("local import file access enforces canonical path ownership boundary",
       and "ImportedFiles.delete(" in body(MAIN, "private fun releasePermission(")
       and (ROOT / "app/src/test/java/com/asoraksh/hermeseditor/ImportedFilesTest.kt").exists())
 
-# --- Read-only Word / Excel / PDF -----------------------------------------
+# --- Word / Excel / PDF / pictures open as documents, never as text -------
 rich = body(MAIN, "private fun readDocumentText(")
-check("rich documents are cached as original bytes, not extracted text",
+DOCVIEWS = (SRC / "DocumentViews.kt").read_text(encoding='utf-8')
+PDFPAGES = (SRC / "PdfPages.kt").read_text(encoding='utf-8')
+PREVIEW = (SRC / "DocumentPreview.kt").read_text(encoding='utf-8')
+check("documents are cached as their original bytes, not extracted text",
       "ImportedFiles.copyAtomic(cachedFile" in open_uri
-      and "DocumentText.isRichDocument" in open_uri)
-check("Word/Excel/PDF tabs open read-only",
-      "readOnly = rich" in open_uri and "var readOnly" in body(VM, "class TabState"))
+      and "DocumentText.view(" in open_uri
+      and "DocumentText.extract(" not in MAIN)
+check("the text reader refuses a document it must not convert to text",
+      "DocumentText.view(name, mime) != null" in rich
+      and "UnsupportedException" in rich)
+check("Word/Excel/PDF/picture tabs open read-only",
+      "readOnly = view != null" in open_uri and "var readOnly" in body(VM, "class TabState"))
 check("Save on a read-only document opens Save As",
       "if (readOnlyDocument)" in MAIN and "readOnly = readOnlyDocument" in MAIN)
 check("read-only state survives the tab manifest",
@@ -261,14 +268,30 @@ check("the manifest accepts Word, Excel and PDF from other apps",
       'android:mimeType="application/pdf"' in MANIFEST_XML
       and 'wordprocessingml.document' in MANIFEST_XML
       and 'spreadsheetml.sheet' in MANIFEST_XML)
-check("the document reader initialises PDFBox before parsing",
-      "ensurePdfInitialized()" in rich and "PdfText.initialize(this)" in MAIN
-      and "DocumentText.extract(" in rich)
+check("PDFBox is initialised before the first page is drawn",
+      "ensurePdfInitialized()" in MAIN and "PdfPages.initialize(this)" in MAIN
+      and "PDFRenderer" in PDFPAGES)
+check("a PDF is drawn page by page instead of turned into text",
+      "fun render(index: Int, widthPx: Int, isActive: () -> Boolean = { true }): Bitmap?" in PDFPAGES
+      and "MemoryUsageSetting.setupTempFileOnly()" in PDFPAGES
+      and "PDFRenderer(loaded)" in PDFPAGES
+      and "class PdfPages(private val file: File) : AutoCloseable" in PDFPAGES)
+check("the preview draws the document itself",
+      "fun WordBody(" in DOCVIEWS and "fun SheetBody(" in DOCVIEWS
+      and "fun PdfPage(" in DOCVIEWS and "fun Picture(" in DOCVIEWS
+      and "DocumentText.View.IMAGE ->" in PREVIEW
+      and "DocumentViews.Picture(uri," in PREVIEW
+      and "DocumentText.View.PDF -> PdfPreview(" in PREVIEW
+      and "DocumentViews.WordBody(content.blocks)" in PREVIEW
+      and "SheetPreview(content.sheets, modifier)" in PREVIEW
+      and "DocumentPreview(documentView, previewUri" in MAIN)
+check("the document tab is not wrapped in the editor scroll container",
+      "if (documentView == null) Modifier.verticalScroll(editorScroll)" in MAIN)
 check("pictures open in a read-only preview tab",
-      "val image = DocumentText.format" in open_uri
-      and "openInNewTab(target, displayName(target), text, readOnly = rich, image = image)" in open_uri
-      and "ImageDocument(" in MAIN and "image.asImageBitmap()" in MAIN
-      and 'put("image", tab.image)' in (SRC / "TabManifest.kt").read_text(encoding='utf-8'))
+      "val view = DocumentText.view(sourceName, mime)" in open_uri
+      and "IMAGE" in (SRC / "DocumentText.kt").read_text(encoding='utf-8')
+      and 'put("view", tab.view?.name ?: JSONObject.NULL)' in
+      (SRC / "TabManifest.kt").read_text(encoding='utf-8'))
 
 # --- First-time CreateDocument save crash & 0-byte prevention ----------
 open_stream = body(MAIN, "private fun openWritableStream(")

@@ -26,7 +26,15 @@
     <string name="err_doc_empty">No readable text was found in this document</string>
     <string name="err_doc_too_large">This document is too large to show in the editor</string>
     <string name="err_doc_save_target">Choose a .txt or .md file for this document</string>
-    <string name="read_only_document">Document text is read-only. Saving creates a new text file.</string>
+    <string name="read_only_document">This document opens read-only. The original file is never changed.</string>
+    <plurals name="pdf_page_count">
+        <item quantity="one">%1$d page</item>
+        <item quantity="other">%1$d pages</item>
+    </plurals>
+    <plurals name="sheet_rows">
+        <item quantity="one">%1$d row</item>
+        <item quantity="other">%1$d rows</item>
+    </plurals>
     <string name="err_read_only_save_as">File is read-only, choose Save As</string>
     <string name="hint">Start writing…</string>
     <string name="dir_menu">Text direction</string>
