@@ -2,6 +2,7 @@ package com.asoraksh.hermeseditor
 
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.security.MessageDigest
 
 /**
@@ -64,6 +65,38 @@ object ImportedFiles {
                 tmp.delete()
                 throw IOException("Could not write ${target.name}")
             }
+        }
+    }
+
+    /**
+     * Copies an original document into app-private storage without decoding it.
+     * Rich files (Word/Excel/PDF) must keep their bytes so a later open can
+     * extract them again; caching decoded text under the original extension
+     * would make the next parse fail.
+     */
+    fun copyAtomic(target: File, input: InputStream, limit: Int = BoundedReader.MAX_BYTES) {
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, target.name + ".tmp")
+        try {
+            input.use { source ->
+                tmp.outputStream().use { sink ->
+                    val buffer = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val read = source.read(buffer)
+                        if (read < 0) break
+                        if (total + read > limit) throw BoundedReader.TooLargeException(limit)
+                        sink.write(buffer, 0, read)
+                        total += read
+                    }
+                }
+            }
+            if (!tmp.renameTo(target)) {
+                target.delete()
+                if (!tmp.renameTo(target)) throw IOException("Could not write ${target.name}")
+            }
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
         }
     }
 

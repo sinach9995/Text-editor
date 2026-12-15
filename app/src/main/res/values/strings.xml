@@ -21,6 +21,11 @@
     <string name="discard_clear">This will clear the editor. Your last saved file will not be changed.</string>
     <string name="err_open">Could not open file</string>
     <string name="err_file_too_large">File is larger than 5 MB</string>
+    <string name="err_doc_unsupported">This document type is not supported</string>
+    <string name="err_doc_encrypted">This document is password protected and cannot be opened</string>
+    <string name="err_doc_empty">No readable text was found in this document</string>
+    <string name="err_doc_too_large">This document is too large to show in the editor</string>
+    <string name="read_only_document">Document text is read-only. Saving creates a new text file.</string>
     <string name="err_read_only_save_as">File is read-only, choose Save As</string>
     <string name="hint">Start writing…</string>
     <string name="dir_menu">Text direction</string>

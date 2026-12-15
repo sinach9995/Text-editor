@@ -52,6 +52,9 @@ class TabState(val id: String) {
     var title: String by mutableStateOf(EditorViewModel.UNTOOLED_TXT)
     var editor: TextFieldValue by mutableStateOf(TextFieldValue(""))
     var isDirty: Boolean by mutableStateOf(false)
+
+    /** Word/Excel/PDF text: the original file is a source, never a save target. */
+    var readOnly: Boolean by mutableStateOf(false)
     var mdPreview: Boolean by mutableStateOf(false)
     var docRtl: Boolean by mutableStateOf(false)
 
@@ -95,6 +98,7 @@ class TabState(val id: String) {
         mdPreview = mdPreview,
         docRtl = docRtl,
         scrollY = scrollY,
+        readOnly = readOnly,
     )
 }
 
@@ -189,6 +193,9 @@ class EditorViewModel : ViewModel() {
 
     val forceSourceMode: Boolean get() = activeTab.forceSourceMode
 
+    /** True while the tab shows text extracted from a Word/Excel/PDF source. */
+    val readOnly: Boolean get() = activeTab.readOnly
+
     var surfaceSession: Int
         get() = activeTab.surfaceSession
         set(value) { activeTab.surfaceSession = value }
@@ -213,7 +220,7 @@ class EditorViewModel : ViewModel() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var store: SessionStore? = null
-    private var reader: ((Uri) -> String?)? = null
+    private var reader: ((Uri, String) -> String?)? = null
     private var draftDir: File? = null
     private var restored = false
 
@@ -222,7 +229,7 @@ class EditorViewModel : ViewModel() {
     }
 
     /** Injected by the Activity; this class reads through it on IO so it stays Context-free. */
-    fun attachReader(read: (Uri) -> String?) {
+    fun attachReader(read: (Uri, String) -> String?) {
         reader = read
     }
 
@@ -411,7 +418,7 @@ class EditorViewModel : ViewModel() {
         legacyDraft: String?,
         lastUri: Uri?,
         lastTitle: String?,
-        readUri: (Uri) -> String?,
+        readUri: (Uri, String) -> String?,
     ) {
         // Attach before the idempotence guard: a session that already has a
         // document (rotation, or a share that arrived first) still needs the
@@ -454,6 +461,7 @@ class EditorViewModel : ViewModel() {
             tab.mdPreview = record.mdPreview
             tab.docRtl = record.docRtl
             tab.scrollY = record.scrollY
+            tab.readOnly = record.readOnly
             _tabs.add(tab)
         }
         if (_tabs.isEmpty()) {
@@ -491,13 +499,14 @@ class EditorViewModel : ViewModel() {
             val uri = tab.uri
             val resolved = resolveHydration(draft, uri != null) {
                 val u = uri!!
-                withContext(Dispatchers.IO) { runCatching { reader?.invoke(u) }.getOrNull() }
+                withContext(Dispatchers.IO) { runCatching { reader?.invoke(u, tab.title) }.getOrNull() }
             }
             if (token != tab.loadToken || !_tabs.contains(tab)) return@launch
             tab.loading = false
             if (resolved == null) {
                 // Unreachable uri: keep the tab clean without disturbing other tabs.
                 tab.uri = null
+                tab.readOnly = false
                 applyText(tab, "", dirty = false)
                 tab.title = UNTOOLED_TXT
                 bumpSession()
@@ -541,7 +550,7 @@ class EditorViewModel : ViewModel() {
      * the target afterwards is how an opened file used to land in -- and wipe --
      * whichever tab happened to be active when the read finished.
      */
-    fun setDocument(tabId: String, uri: Uri?, newTitle: String, text: String) {
+    fun setDocument(tabId: String, uri: Uri?, newTitle: String, text: String, readOnly: Boolean = false) {
         val tab = _tabs.firstOrNull { it.id == tabId } ?: return
         retireDraft(tab)
         tab.loadToken++
@@ -552,6 +561,7 @@ class EditorViewModel : ViewModel() {
         tab.history.reset()
         tab.charCount = text.length
         tab.isDirty = false
+        tab.readOnly = readOnly
         tab.hydrated = true
         tab.fresh = true
         tab.forceSourceMode = false
@@ -574,7 +584,7 @@ class EditorViewModel : ViewModel() {
      * Returns the new tab id, or null when the tab budget refuses another tab
      * (the caller then leaves both the strip and the file untouched).
      */
-    fun openInNewTab(uri: Uri?, newTitle: String, text: String): String? {
+    fun openInNewTab(uri: Uri?, newTitle: String, text: String, readOnly: Boolean = false): String? {
         if (!TabBudget.canAccept(records(), text.length)) return null
         val tab = TabState(nextId())
         tab.hydrated = true
@@ -582,7 +592,7 @@ class EditorViewModel : ViewModel() {
         _tabs.add(tab)
         activeTabId = tab.id
         home = false
-        setDocument(tab.id, uri, newTitle, text)
+        setDocument(tab.id, uri, newTitle, text, readOnly)
         return tab.id
     }
 
@@ -598,6 +608,8 @@ class EditorViewModel : ViewModel() {
     fun setDocumentUri(tabId: String, uri: Uri?) {
         val tab = _tabs.firstOrNull { it.id == tabId } ?: return
         replaceUri(tab, uri)
+        // Saving an extracted document creates a normal text/Markdown copy.
+        tab.readOnly = false
         persistManifest()
     }
 
@@ -623,7 +635,7 @@ class EditorViewModel : ViewModel() {
         val uri = tab.uri
         val resolved = resolveHydration(draft, uri != null) {
             val u = uri!!
-            withContext(Dispatchers.IO) { runCatching { reader?.invoke(u) }.getOrNull() }
+            withContext(Dispatchers.IO) { runCatching { reader?.invoke(u, tab.title) }.getOrNull() }
         } ?: return null
         if (!_tabs.contains(tab)) return null
         if (!tab.hydrated) {

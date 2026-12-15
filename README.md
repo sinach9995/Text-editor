@@ -8,6 +8,7 @@ Hermes Text Editor is made for distraction-free writing: open a file, write comf
 
 - Create plain-text (`.txt`) and Markdown (`.md`) documents
 - Open `.txt`, `.md`, and `.markdown` files with Android's system file picker
+- Read `.docx`, `.xlsx`, and `.pdf` files as text, without changing the original document
 - Open supported files directly from your Android file manager or other apps (such as Telegram); when an external app grants only temporary access, Hermes keeps an app-private copy while the file stays open or on Recent
 - Save the current document normally, with clear save and error feedback
 - Press and hold the floppy icon (bottom-right corner) to use:
@@ -37,6 +38,17 @@ Markdown source remains unchanged when you edit or save it. Source mode adds vis
 GitHub-style Markdown tables render in **Preview** with aligned columns, inline formatting, RTL support, and horizontal scrolling when a table is wider than the screen.
 
 If you need a readable text-only copy, press and hold the floppy icon and choose **Export as plain text…**. Tables are formatted cleanly row by row, and the original Markdown file is not changed.
+
+## Word, Excel, and PDF
+
+Hermes can open modern Word (`.docx`), modern Excel (`.xlsx`), and PDF files through the same Open button, the Recent page, or another app's **Open with** menu. Their text is extracted on the device; nothing is uploaded.
+
+These documents open as **read-only text**. Word paragraphs and tables, Excel rows and sheets, and PDF page text are shown in the editor so you can read, search, select, and copy them. **Save** on one of these tabs opens **Save as…**, so the original `.docx`, `.xlsx`, or `.pdf` is never replaced by plain text.
+
+- Scanned PDFs have no text layer; Hermes reports that no readable text was found.
+- Password-protected PDFs are not opened.
+- Legacy binary formats (`.doc`, `.xls`, `.ppt`) are not supported.
+- Very large documents are refused instead of risking the app being killed.
 
 ## Find, Undo, and Redo
 
@@ -107,8 +119,8 @@ Up to ten documents can stay open, and the app refuses new tabs once the combine
 
 ## Current version
 
-- **Version:** 1.7.1
-- **Version code:** 17
+- **Version:** 1.8.0
+- **Version code:** 18
 - **Package:** `com.asoraksh.hermeseditor`
 
 ## Independent project notice

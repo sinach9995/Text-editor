@@ -54,6 +54,7 @@ open_in = body(MAIN, "private fun openIncoming(")
 # 1.7: the picker and the share intent both hand the uri to openUri, so the
 # bounded-read contract is asserted on the one function they share.
 open_uri = body(MAIN, "private fun openUri(")
+read_doc = body(MAIN, "private fun readDocumentText(")
 restore_last = body(MAIN, "private fun restoreLastSession(")
 
 # --- The manifest replaces single-document identity ----------------------
@@ -89,9 +90,9 @@ check("an unreadable uri degrades to untitled instead of crashing", "tab.title =
 # --- Every open path is bounded ------------------------------------------
 check("BoundedReader has a 5 MB ceiling", "MAX_BYTES: Int = 5 * 1024 * 1024" in BOUNDED)
 check("BoundedReader throws instead of truncating", "TooLargeException" in BOUNDED)
-check("the Open dialog is bounded", "openUri(it)" in open_doc and "BoundedReader.readText" in open_uri)
-check("the share intent path is bounded", "private fun openIncoming(uri: Uri) = openUri(uri)" in MAIN and "BoundedReader.readText" in open_uri)
-check("the cold-start read lambda is bounded", "BoundedReader.readText" in restore_last)
+check("the Open dialog is bounded", "openUri(it)" in open_doc and "BoundedReader.readText" in read_doc)
+check("the share intent path is bounded", "private fun openIncoming(uri: Uri) = openUri(uri)" in MAIN and "readDocumentText(" in open_uri)
+check("the cold-start read lambda is bounded", "readDocumentText(" in restore_last and "BoundedReader.readText" in read_doc)
 check("a too-large file reports instead of silently failing",
       open_uri.count("TooLargeException") >= 1)
 check("no unbounded readText() call is left in the Activity",
@@ -135,7 +136,7 @@ check("attachDraft keeps the v1.5 signature", "fun attachDraft(recoveryFile: Fil
 check("setDocument invalidates an in-flight hydrate", "tab.loadToken++" in set_doc)
 check("an incoming file opens beside the open documents, not over them",
       "openIncoming(uri)" in MAIN and "pendingIncoming" not in MAIN
-      and "vm.openInNewTab(target, displayName(target), text)" in open_uri)
+      and "vm.openInNewTab(target, displayName(target), text, readOnly = rich)" in open_uri)
 
 # --- Grants ---------------------------------------------------------------
 check("writeTabToUri persists the grant and backs both Save and Save As",
@@ -209,7 +210,7 @@ check("document operations take the tab id instead of resolving activeTab",
       "fun setDocument(tabId: String" in VM and "fun setDocumentUri(tabId: String" in VM
       and "fun renameTitle(tabId: String" in VM)
 check("open paths add a tab instead of replacing the active one",
-      "vm.openInNewTab(target, displayName(target), text)" in open_uri
+      "vm.openInNewTab(target, displayName(target), text, readOnly = rich)" in open_uri
       and "vm.setDocument(tabId" not in open_uri
       and "vm.setDocument(tabId" not in open_doc and "vm.setDocument(tabId" not in open_in)
 check("a share on cold start rebuilds the tab strip before it is applied",
@@ -231,11 +232,33 @@ check("non-persistable URIs copy into app-private ImportedFiles cache",
       "ImportedFiles.targetFile(" in open_uri
       and "ImportedFiles.writeAtomic(" in open_uri
       and "openInputStreamFor(" in open_uri
-      and "openInputStreamFor(" in restore_last)
+      and "readDocumentText(" in restore_last)
 check("local import file access enforces canonical path ownership boundary",
       "ImportedFiles.ownedFile(" in MAIN
       and "ImportedFiles.delete(" in body(MAIN, "private fun releasePermission(")
       and (ROOT / "app/src/test/java/com/asoraksh/hermeseditor/ImportedFilesTest.kt").exists())
+
+# --- Read-only Word / Excel / PDF -----------------------------------------
+rich = body(MAIN, "private fun readDocumentText(")
+check("rich documents are cached as original bytes, not extracted text",
+      "ImportedFiles.copyAtomic(cachedFile" in open_uri
+      and "DocumentText.isRichDocument" in open_uri)
+check("Word/Excel/PDF tabs open read-only",
+      "readOnly = rich" in open_uri and "var readOnly" in body(VM, "class TabState"))
+check("Save on a read-only document opens Save As",
+      "if (readOnlyDocument)" in MAIN and "readOnly = readOnlyDocument" in MAIN)
+check("read-only state survives the tab manifest",
+      'put("readOnly", tab.readOnly)' in (SRC / "TabManifest.kt").read_text(encoding='utf-8')
+      and "readOnly = item.optBoolean" in (SRC / "TabManifest.kt").read_text(encoding='utf-8'))
+check("the picker advertises Word, Excel and PDF",
+      "application/pdf" in MAIN and '"application/pdf"' in MAIN
+      and "openDocument.launch(DOCUMENT_MIME_TYPES)" in MAIN)
+check("the manifest accepts Word, Excel and PDF from other apps",
+      'android:mimeType="application/pdf"' in MANIFEST_XML
+      and 'wordprocessingml.document' in MANIFEST_XML
+      and 'spreadsheetml.sheet' in MANIFEST_XML)
+check("the document reader initialises PDFBox before parsing",
+      "PdfText.initialize(this)" in rich and "DocumentText.extract(" in rich)
 
 # --- First-time CreateDocument save crash & 0-byte prevention ----------
 open_stream = body(MAIN, "private fun openWritableStream(")

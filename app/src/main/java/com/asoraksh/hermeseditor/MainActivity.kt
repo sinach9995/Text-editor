@@ -70,6 +70,21 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.core.view.WindowCompat
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        /**
+         * SAF filters are MIME based, so the vendor types are listed explicitly:
+         * a picker that only answers text/* never shows a .docx or .pdf.
+         */
+        private val DOCUMENT_MIME_TYPES = arrayOf(
+            "text/plain", "text/markdown", "text/*",
+            "application/pdf",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/msword",
+            "application/vnd.ms-excel",
+        )
+    }
+
     private val prefs by lazy { getSharedPreferences("hermes_editor", MODE_PRIVATE) }
 
     // One source of truth shared by the Activity-level result callbacks and
@@ -94,6 +109,37 @@ class MainActivity : ComponentActivity() {
     private fun openInputStreamFor(uri: Uri): java.io.InputStream? =
         if (uri.scheme == "file") ownedImportFile(uri)?.let { java.io.FileInputStream(it) }
         else contentResolver.openInputStream(uri)
+
+    private var pdfInitialized = false
+
+    /**
+     * Reads a text file or extracts the readable text of a Word, Excel or PDF
+     * document. Rich documents are parsed from an app-private copy so the
+     * original is never opened for writing.
+     */
+    private fun readDocumentText(uri: Uri, name: String): String {
+        val mime = runCatching { contentResolver.getType(uri) }.getOrNull()
+        val format = DocumentText.format(name, mime)
+        if (format == DocumentText.Format.TEXT) {
+            return openInputStreamFor(uri)?.let { BoundedReader.readText(it) }
+                ?: throw java.io.IOException("Could not open input stream")
+        }
+        if (format == DocumentText.Format.UNSUPPORTED) throw DocumentText.UnsupportedException()
+        if (format == DocumentText.Format.PDF && !pdfInitialized) {
+            PdfText.initialize(this)
+            pdfInitialized = true
+        }
+        ownedImportFile(uri)?.let { return DocumentText.extract(it, name, mime) }
+        val suffix = name.substringAfterLast('.', "bin").take(8)
+        val temp = File.createTempFile("hermes-doc-", ".$suffix", cacheDir)
+        try {
+            val input = openInputStreamFor(uri) ?: throw java.io.IOException("Could not open input stream")
+            ImportedFiles.copyAtomic(temp, input, DocumentText.MAX_SOURCE_BYTES)
+            return DocumentText.extract(temp, name, mime)
+        } finally {
+            runCatching { temp.delete() }
+        }
+    }
 
     private fun openWritableStream(uri: Uri): java.io.OutputStream {
         var lastError: Throwable? = null
@@ -218,6 +264,8 @@ class MainActivity : ComponentActivity() {
         val persistedRead = takePersistablePermissions(source)
         val key = documentKey(source)
         val sourceName = displayName(source)
+        val mime = runCatching { contentResolver.getType(source) }.getOrNull()
+        val rich = DocumentText.isRichDocument(sourceName, mime)
         val cachedFile = if (!persistedRead) ImportedFiles.targetFile(importsDir, key, sourceName) else null
         val cachedUri = cachedFile?.let { Uri.fromFile(it) }
         // An already-open file is jumped to, never opened twice: two tabs on one
@@ -233,36 +281,57 @@ class MainActivity : ComponentActivity() {
         // gets a tab of its own once it has been read, so a tab switch during the
         // read cannot matter at all.
         lifecycleScope.launch {
+            var createdCache = false
             val result = withContext(Dispatchers.IO) {
-                runCatching { openInputStreamFor(source)?.let { BoundedReader.readText(it) } }
+                runCatching {
+                    if (cachedFile != null && cachedUri != null) {
+                        if (rich) {
+                            // Keep the original bytes, not decoded text: a cached
+                            // .docx/.pdf must still be parseable after a restart.
+                            val input = openInputStreamFor(source)
+                                ?: throw java.io.IOException("Could not open input stream")
+                            ImportedFiles.copyAtomic(cachedFile, input, DocumentText.MAX_SOURCE_BYTES)
+                            createdCache = true
+                            cachedUri to readDocumentText(cachedUri, sourceName)
+                        } else {
+                            val text = readDocumentText(source, sourceName)
+                            ImportedFiles.writeAtomic(cachedFile, text)
+                            createdCache = true
+                            cachedUri to text
+                        }
+                    } else {
+                        source to readDocumentText(source, sourceName)
+                    }
+                }
             }
-            val text = result.getOrNull()
-            when {
-                result.exceptionOrNull() is BoundedReader.TooLargeException ->
-                    notifyMessage(getString(R.string.err_file_too_large))
-                // Leave every buffer untouched; an empty tab here would be an
-                // empty tab the user never asked for.
-                text == null -> {
-                    notifyMessage(getString(R.string.err_open))
-                    // A row that cannot be read any more fails on every tap;
-                    // forget it instead of leaving a dead entry on the list.
-                    if (fromRecent) forgetRecent(RecentFile(source.toString(), sourceName))
-                }
-                else -> {
-                    val target = if (cachedFile != null) {
-                        withContext(Dispatchers.IO) {
-                            runCatching { ImportedFiles.writeAtomic(cachedFile, text); cachedUri }.getOrNull()
-                        } ?: source
-                    } else {
-                        source
-                    }
-                    if (vm.openInNewTab(target, displayName(target), text) == null) {
-                        if (cachedUri != null && target == cachedUri) releasePermission(target)
-                        notifyMessage(getString(if (vm.tabs.size >= TabBudget.MAX_TABS) R.string.tab_limit_reached else R.string.tab_memory_reached))
-                    } else {
-                        rememberRecent(target, displayName(target))
+            val opened = result.getOrNull()
+            if (opened == null) {
+                if (createdCache) cachedFile?.let { ImportedFiles.delete(it) }
+                when (val failure = result.exceptionOrNull()) {
+                    is DocumentText.UnsupportedException -> notifyMessage(getString(R.string.err_doc_unsupported))
+                    is DocumentText.EncryptedException -> notifyMessage(getString(R.string.err_doc_encrypted))
+                    is DocumentText.EmptyException -> notifyMessage(getString(R.string.err_doc_empty))
+                    is DocumentText.SourceTooLargeException,
+                    is DocumentText.TextTooLargeException,
+                    is DocumentText.PageLimitException -> notifyMessage(getString(R.string.err_doc_too_large))
+                    is BoundedReader.TooLargeException ->
+                        notifyMessage(getString(if (rich) R.string.err_doc_too_large else R.string.err_file_too_large))
+                    else -> {
+                        notifyMessage(getString(R.string.err_open))
+                        // A row that cannot be read any more fails on every tap;
+                        // forget it instead of leaving a dead entry on the list.
+                        if (fromRecent) forgetRecent(RecentFile(source.toString(), sourceName))
                     }
                 }
+                return@launch
+            }
+            val (target, text) = opened
+            if (vm.openInNewTab(target, displayName(target), text, readOnly = rich) == null) {
+                if (cachedUri != null && target == cachedUri) releasePermission(target)
+                notifyMessage(getString(if (vm.tabs.size >= TabBudget.MAX_TABS) R.string.tab_limit_reached else R.string.tab_memory_reached))
+            } else {
+                rememberRecent(target, displayName(target))
+                if (rich) notifyMessage(getString(R.string.read_only_document))
             }
         }
     }
@@ -286,7 +355,10 @@ class MainActivity : ComponentActivity() {
      */
     private fun documentKey(uri: Uri): String = runCatching {
         if (android.provider.DocumentsContract.isDocumentUri(this, uri)) {
-            android.provider.DocumentsContract.getDocumentId(uri)
+            // A document id is only unique inside its provider. Without the
+            // authority two providers that both call a file "1" share a tab and
+            // an import-cache path.
+            "${uri.authority}:${android.provider.DocumentsContract.getDocumentId(uri)}"
         } else null
     }.getOrNull() ?: uri.toString()
     private var pendingSaveTabId: String? = null
@@ -390,9 +462,10 @@ class MainActivity : ComponentActivity() {
             lastUri = legacy?.first,
             lastTitle = legacy?.second,
         ) { uri ->
-            // Bounded, like every other read path: a 40 MB remembered file must
-            // not kill the process before the first frame.
-            openInputStreamFor(uri)?.let { BoundedReader.readText(it) }
+            // Restored tabs can be plain text or an extracted Word/Excel/PDF
+            // copy; both go through the same bounded reader.
+            val name = runCatching { displayName(uri) }.getOrDefault("Document.txt")
+            readDocumentText(uri, name)
         }
     }
 
@@ -422,6 +495,12 @@ class MainActivity : ComponentActivity() {
 
     private fun writeTabToUri(uri: Uri, saveAs: Boolean) {
         val tabId = takeSaveTabId()
+        // The UI already routes Save to Save As, but a stale button or a future
+        // caller must not be able to write text over a .docx/.xlsx/.pdf.
+        if (!saveAs && vm.tabs.firstOrNull { it.id == tabId }?.readOnly == true) {
+            fallbackSaveAsAfterDenied(null)
+            return
+        }
         takePersistablePermissions(uri)
         lifecycleScope.launch {
             val draft = vm.awaitTextOf(tabId) ?: run {
@@ -487,7 +566,8 @@ class MainActivity : ComponentActivity() {
             }
         } catch (_: Exception) { }
         val fallback = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
-        return if (fallback != null && !fallback.startsWith("msf:") && !fallback.contains(":")) fallback else "Document.txt"
+        if (fallback != null && !fallback.startsWith("msf:") && !fallback.contains(":")) return fallback
+        return DocumentText.defaultName(runCatching { contentResolver.getType(uri) }.getOrNull())
     }
 
     private fun openLink(url: String) {
@@ -630,6 +710,7 @@ class MainActivity : ComponentActivity() {
         var dirSession by remember { mutableStateOf(0) }
         val docRtl by vm::docRtl
         val mdPreview by vm::mdPreview
+        val readOnlyDocument by vm::readOnly
         fun captureAnchor(screen: Offset): DocumentAnchor = if (mdPreview)
             previewAnchors.capture(previewScroll.value + screen.y - previewTop, screen.y)
         else sourceAnchor(screen)
@@ -1025,7 +1106,7 @@ class MainActivity : ComponentActivity() {
                         .pointerInput(Unit) {
                             detectTapGestures {
                                 editorFocus.requestFocus()
-                                keyboardController?.show()
+                                if (!readOnlyDocument) keyboardController?.show()
                             }
                         }
                         .verticalScroll(editorScroll).padding(horizontal = 20.dp)
@@ -1035,6 +1116,7 @@ class MainActivity : ComponentActivity() {
                     BasicTextField(
                         value = editor,
                         enabled = !vm.home,
+                        readOnly = readOnlyDocument,
                         onValueChange = { newValue ->
                             vm.onTextChanged(newValue, allowCoalescing = !pastedEdit)
                             pastedEdit = false
@@ -1118,12 +1200,18 @@ class MainActivity : ComponentActivity() {
                         showDocuments = imeBottom == 0,
                         canUndo = historyTick >= 0 && history.canUndo,
                         canRedo = historyTick >= 0 && history.canRedo,
-                        onSave = { vm.documentUri?.let { pendingSaveTabId = vm.activeTabId; saveToUri(it) } ?: run { showFormatChoice = true } },
+                        onSave = {
+                            // A tab showing text extracted from Word/Excel/PDF:
+                            // Save must never write that text over the original.
+                            if (readOnlyDocument) {
+                                history.breakCoalescing(); showFormatChoice = true
+                            } else vm.documentUri?.let { pendingSaveTabId = vm.activeTabId; saveToUri(it) } ?: run { showFormatChoice = true }
+                        },
                         onSaveAs = { history.breakCoalescing(); showFormatChoice = true },
                         onExport = { pendingSaveTabId = vm.activeTabId; launchSaf(R.string.save_failed) { exportDocument.launch(baseName(title) + ".txt") } },
                         onNew = { newFile(false) },
                         onNewMarkdown = { newFile(true) },
-                        onOpen = { launchSaf(R.string.err_open) { openDocument.launch(arrayOf("text/plain", "text/markdown", "text/*")) } },
+                        onOpen = { launchSaf(R.string.err_open) { openDocument.launch(DOCUMENT_MIME_TYPES) } },
                         undo = { vm.undo() },
                         redo = { vm.redo() },
                     )
@@ -1149,7 +1237,7 @@ class MainActivity : ComponentActivity() {
                     files = recentList(),
                     openUris = vm.tabs.mapNotNull { it.uri?.toString() }.toSet(),
                     onNew = { newFile(false) },
-                    onOpen = { launchSaf(R.string.err_open) { openDocument.launch(arrayOf("text/plain", "text/markdown", "text/*")) } },
+                    onOpen = { launchSaf(R.string.err_open) { openDocument.launch(DOCUMENT_MIME_TYPES) } },
                     onFile = { openRecent(it) },
                     onForget = ::forgetRecent,
                     modifier = Modifier.fillMaxSize().padding(innerPadding),
