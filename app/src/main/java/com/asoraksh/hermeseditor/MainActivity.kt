@@ -461,11 +461,10 @@ class MainActivity : ComponentActivity() {
             legacyDraft = legacyDraft,
             lastUri = legacy?.first,
             lastTitle = legacy?.second,
-        ) { uri ->
+        ) { uri, name ->
             // Restored tabs can be plain text or an extracted Word/Excel/PDF
             // copy; both go through the same bounded reader.
-            val name = runCatching { displayName(uri) }.getOrDefault("Document.txt")
-            readDocumentText(uri, name)
+            readDocumentText(uri, runCatching { displayName(uri) }.getOrDefault(name))
         }
     }
 
