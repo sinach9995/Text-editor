@@ -73,7 +73,7 @@ class MainActivity : ComponentActivity() {
     companion object {
         /**
          * SAF filters are MIME based, so the vendor types are listed explicitly:
-         * a picker that only answers text/* never shows a .docx or .pdf.
+         * a picker that only answers text types never shows a .docx or .pdf.
          */
         private val DOCUMENT_MIME_TYPES = arrayOf(
             "text/plain", "text/markdown", "text/*",
