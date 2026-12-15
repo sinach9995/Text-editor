@@ -6,7 +6,6 @@ import org.xml.sax.helpers.DefaultHandler
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FilterInputStream
-import java.io.IOException
 import java.io.InputStream
 import java.io.StringReader
 import java.nio.charset.Charset
@@ -21,39 +20,85 @@ import javax.xml.parsers.SAXParserFactory
 import kotlin.math.roundToLong
 
 /**
- * Local text extraction for documents the editor cannot edit in place.
+ * Structural reader for documents the editor shows but cannot edit.
  *
- * Word and Excel are OOXML zip packages; PDF text comes from [PdfText]. These
- * files open through the same path as plain text, but the original file is
- * never used as a save target. The caller marks the tab read-only and Save
- * becomes Save As, so a .docx/.xlsx/.pdf can never be replaced by plain text.
+ * Nothing here produces a text buffer: Word becomes paragraphs and tables with
+ * their run properties, Excel becomes a grid of cells, and a PDF is drawn page
+ * by page through [PdfPages]. The original file is never a save target.
  */
 object DocumentText {
 
     enum class Format { TEXT, DOCX, XLSX, PDF, IMAGE, UNSUPPORTED }
 
-    /** Raw package ceiling, before extraction. PDFs are often larger than text files. */
+    /** How a tab draws its document; null means the ordinary text editor. */
+    enum class View { PDF, WORD, SHEET, IMAGE }
+
+    /** Raw package ceiling, before parsing. PDFs are often larger than text files. */
     const val MAX_SOURCE_BYTES: Int = 50 * 1024 * 1024
     const val MAX_PDF_SOURCE_BYTES: Int = 200 * 1024 * 1024
     const val MAX_IMAGE_SOURCE_BYTES: Int = 80 * 1024 * 1024
 
-    /** Extracted text ceiling; the tab budget is 6M characters in total. */
-    const val MAX_TEXT_CHARS: Int = 4_000_000
+    /**
+     * Structure ceiling. A preview keeps every parsed run in the heap, so the
+     * limit counts characters of document text rather than source bytes.
+     */
+    const val MAX_TEXT_CHARS: Int = 2_000_000
 
     private const val MAX_ENTRY_BYTES: Int = 32 * 1024 * 1024
     private const val MAX_PACKAGE_BYTES: Long = 64L * 1024 * 1024
-    private const val MAX_PDF_PAGES: Int = 1000
+    private const val MAX_BLOCKS: Int = 20_000
+    private const val MAX_SHEET_ROWS: Int = 5_000
+    private const val MAX_SHEET_COLUMNS: Int = 64
 
     /** Bytes inspected for a document type declaration before the XML parse. */
     private const val PROLOG_LIMIT: Int = 4096
 
     open class DocumentReadException(message: String) : Exception(message)
     class UnsupportedException : DocumentReadException("unsupported document format")
-    class EmptyException : DocumentReadException("document has no readable text")
+    class EmptyException : DocumentReadException("document has no readable content")
     class EncryptedException : DocumentReadException("document is password protected")
     class SourceTooLargeException(val limit: Int) : DocumentReadException("document exceeds $limit bytes")
     class TextTooLargeException(val limit: Int) : DocumentReadException("document text exceeds $limit characters")
     class PageLimitException(val limit: Int) : DocumentReadException("document exceeds $limit pages")
+
+    // --- Content model -----------------------------------------------------
+
+    enum class Align { START, CENTER, END }
+
+    enum class ParagraphStyle { BODY, TITLE, HEADING, SUBHEADING, QUOTE }
+
+    /** One formatted run of text inside a paragraph. */
+    data class Span(
+        val text: String,
+        val bold: Boolean = false,
+        val italic: Boolean = false,
+        val underline: Boolean = false,
+        val sizePt: Float = 0f,
+    )
+
+    sealed interface Block {
+        data class Paragraph(
+            val spans: List<Span>,
+            val style: ParagraphStyle = ParagraphStyle.BODY,
+            val align: Align = Align.START,
+            val bullet: Boolean = false,
+        ) : Block
+
+        data class Table(val rows: List<List<List<Span>>>) : Block
+    }
+
+    data class Cell(val text: String, val bold: Boolean = false, val numeric: Boolean = false)
+
+    data class Sheet(
+        val name: String,
+        val rows: List<List<Cell>>,
+        val columnWidths: List<Float>,
+    )
+
+    sealed interface Content {
+        data class Word(val blocks: List<Block>) : Content
+        data class Book(val sheets: List<Sheet>) : Content
+    }
 
     fun format(name: String?, mime: String?): Format {
         val ext = name?.substringAfterLast('.', "")?.lowercase(Locale.US)
@@ -89,8 +134,19 @@ object DocumentText {
         }
     }
 
-    fun isRichFormat(format: Format): Boolean =
-        format == Format.DOCX || format == Format.XLSX || format == Format.PDF || format == Format.IMAGE
+    /** Preview kind for a file, or null when it belongs in the text editor. */
+    fun view(name: String?, mime: String?): View? = when (format(name, mime)) {
+        Format.PDF -> View.PDF
+        Format.DOCX -> View.WORD
+        Format.XLSX -> View.SHEET
+        Format.IMAGE -> View.IMAGE
+        else -> null
+    }
+
+    fun isRichFormat(format: Format): Boolean = when (format) {
+        Format.DOCX, Format.XLSX, Format.PDF, Format.IMAGE -> true
+        else -> false
+    }
 
     fun isRichDocument(name: String?, mime: String?): Boolean = isRichFormat(format(name, mime))
 
@@ -130,17 +186,15 @@ object DocumentText {
         else -> "Document.txt"
     }
 
-    fun extract(file: File, name: String?, mime: String?): String {
+    /** Parses a Word or Excel package. PDF and pictures are drawn from the file itself. */
+    fun readContent(file: File, name: String?, mime: String?): Content {
         val limit = maxSourceBytes(name, mime)
         if (file.length() > limit) throw SourceTooLargeException(limit)
         return try {
             when (format(name, mime)) {
-                Format.TEXT -> BoundedReader.readText(file)
-                Format.DOCX -> readDocx(file)
-                Format.XLSX -> readXlsx(file)
-                Format.PDF -> PdfText.extract(file, MAX_TEXT_CHARS, MAX_PDF_PAGES)
-                Format.IMAGE -> throw UnsupportedException()
-                Format.UNSUPPORTED -> throw UnsupportedException()
+                Format.DOCX -> Content.Word(readDocx(file))
+                Format.XLSX -> Content.Book(readXlsx(file))
+                else -> throw UnsupportedException()
             }
         } catch (e: DocumentReadException) {
             throw e
@@ -153,89 +207,245 @@ object DocumentText {
 
     // --- Word (.docx/.docm) ------------------------------------------------
 
-    private fun readDocx(file: File): String {
-        val out = BoundedText(MAX_TEXT_CHARS)
+    private fun readDocx(file: File): List<Block> {
+        val handler = WordHandler()
         ZipFile(file).use { zip ->
             val budget = ByteBudget(MAX_PACKAGE_BYTES)
-            zip.openBounded("word/document.xml", budget).use { input -> parseXml(input, WordHandler(out)) }
+            zip.openBounded("word/document.xml", budget).use { input -> parseXml(input, handler) }
         }
-        return out.finish()
+        return handler.finish()
     }
 
-    private class WordHandler(private val out: BoundedText) : DefaultHandler() {
-        private var textDepth = 0
-        private var runDepth = 0
+    /**
+     * Builds paragraphs and tables. Word wraps every paragraph in `<w:p>`; the
+     * run properties inside `<w:rPr>` decide bold/italic/size, and `<w:pPr>`
+     * carries the paragraph style, alignment and bullet flag.
+     */
+    private class WordHandler : DefaultHandler() {
+        private val blocks = ArrayList<Block>()
+        private var chars = 0
         private var fallbackDepth = 0
-        private var tableDepth = 0
-        private var cellDepth = 0
-        private var firstCell = true
+
+        // Current paragraph
+        private var inParagraph = 0
+        private var spans: MutableList<Span>? = null
+        private var paragraphStyle = ParagraphStyle.BODY
+        private var align = Align.START
+        private var bullet = false
+
+        // Current run
+        private var bold = false
+        private var italic = false
+        private var underline = false
+        private var sizePt = 0f
+        private var inRunProperties = 0
+        private var inParagraphProperties = 0
+        private var inText = 0
+        private val pending = StringBuilder()
+
+        // Current table
+        private var table: ArrayList<MutableList<MutableList<Span>>>? = null
+        private var row: MutableList<MutableList<Span>>? = null
+        private var cell: MutableList<Span>? = null
 
         override fun startElement(uri: String?, localName: String, qName: String?, attributes: Attributes?) {
-            if (localName == "Fallback") {
-                fallbackDepth++
-                return
-            }
-            if (fallbackDepth > 0) return
             when (localName) {
-                "r" -> runDepth++
-                "t" -> textDepth++
-                "tab" -> if (runDepth > 0) out.append('\t')
-                "br", "cr" -> out.append('\n')
+                "Fallback" -> {
+                    fallbackDepth++
+                    return
+                }
+                "p" -> {
+                    if (fallbackDepth > 0) return
+                    // Sibling paragraphs inside one cell start a new line; the
+                    // first one does not (inParagraph is already 0 here).
+                    if (cell?.isNotEmpty() == true) cell?.add(Span("\n"))
+                    inParagraph++
+                    if (spans == null) spans = ArrayList()
+                    paragraphStyle = ParagraphStyle.BODY
+                    align = Align.START
+                    bullet = false
+                    return
+                }
+                "pPr" -> {
+                    if (fallbackDepth > 0) return
+                    inParagraphProperties++
+                    return
+                }
+                "rPr" -> {
+                    if (fallbackDepth > 0) return
+                    inRunProperties++
+                    return
+                }
+                "r" -> {
+                    if (fallbackDepth > 0) return
+                    bold = false
+                    italic = false
+                    underline = false
+                    sizePt = 0f
+                    return
+                }
+                "t" -> {
+                    if (fallbackDepth > 0) return
+                    inText++
+                    pending.setLength(0)
+                    return
+                }
+                // w:tab and w:br are siblings of w:t, never children, so they
+                // cannot ride in `pending` (the next w:t clears it). They are
+                // pushed as their own run content instead.
+                "tab" -> if (fallbackDepth == 0 && spans != null || cell != null) push(Span("\t"))
+                "br", "cr" -> if (fallbackDepth == 0 && (inParagraph > 0 || cell != null)) push(Span("\n"))
                 "tbl" -> {
-                    tableDepth++
-                    out.newLineIfNeeded()
+                    if (fallbackDepth > 0) return
+                    flushParagraph()
+                    table = ArrayList()
+                    return
                 }
                 "tr" -> {
-                    out.newLineIfNeeded()
-                    firstCell = true
+                    if (fallbackDepth > 0 || table == null) return
+                    row = ArrayList()
+                    return
                 }
                 "tc" -> {
-                    if (tableDepth > 0) {
-                        out.trimEndSpaces()
-                        if (!firstCell) out.append('\t')
-                        firstCell = false
-                    }
-                    cellDepth++
+                    if (fallbackDepth > 0 || row == null) return
+                    cell = ArrayList()
+                    return
                 }
+            }
+            if (fallbackDepth > 0) return
+            when {
+                localName == "pStyle" && inParagraphProperties > 0 ->
+                    paragraphStyle = styleOf(attributes?.valueOfLocal("val"))
+                localName == "jc" && inParagraphProperties > 0 ->
+                    align = when (attributes?.valueOfLocal("val")?.lowercase(Locale.US)) {
+                        "center" -> Align.CENTER
+                        "right", "end" -> Align.END
+                        else -> Align.START
+                    }
+                localName == "numPr" && inParagraphProperties > 0 -> bullet = true
+                inRunProperties > 0 && localName == "b" -> bold = !isFalse(attributes?.valueOfLocal("val"))
+                inRunProperties > 0 && localName == "i" -> italic = !isFalse(attributes?.valueOfLocal("val"))
+                // w:u carries "none" when a style turns underline back off.
+                inRunProperties > 0 && localName == "u" ->
+                    underline = attributes?.valueOfLocal("val")?.lowercase(Locale.US) !in setOf("none", "0", "false")
+                inRunProperties > 0 && localName == "sz" ->
+                    sizePt = (attributes?.valueOfLocal("val")?.toFloatOrNull() ?: 0f) / 2f
             }
         }
 
         override fun characters(ch: CharArray, start: Int, length: Int) {
-            if (textDepth > 0 && fallbackDepth == 0) out.append(ch, start, length)
+            if (inText <= 0 || fallbackDepth > 0) return
+            chars += length
+            if (chars > MAX_TEXT_CHARS) throw TextTooLargeException(MAX_TEXT_CHARS)
+            pending.append(ch, start, length)
         }
 
         override fun endElement(uri: String?, localName: String, qName: String?) {
-            if (localName == "Fallback") {
-                if (fallbackDepth > 0) fallbackDepth--
-                return
-            }
-            if (fallbackDepth > 0) return
             when (localName) {
-                "t" -> if (textDepth > 0) textDepth--
-                "r" -> if (runDepth > 0) runDepth--
-                "tc" -> if (cellDepth > 0) cellDepth--
-                "tr" -> {
-                    out.trimEndSpaces()
-                    out.append('\n')
+                "Fallback" -> {
+                    if (fallbackDepth > 0) fallbackDepth--
+                    return
                 }
-                "tbl" -> {
-                    if (tableDepth > 0) tableDepth--
-                    out.trimEndSpaces()
-                    out.newLineIfNeeded()
+                "t" -> {
+                    if (inText > 0) inText--
+                    if (fallbackDepth == 0 && pending.isNotEmpty()) {
+                        push(Span(pending.toString(), bold, italic, underline, sizePt))
+                        pending.setLength(0)
+                    }
+                    return
+                }
+                "rPr" -> {
+                    if (inRunProperties > 0) inRunProperties--
+                    return
+                }
+                "pPr" -> {
+                    if (inParagraphProperties > 0) inParagraphProperties--
+                    return
                 }
                 "p" -> {
-                    if (tableDepth == 0) out.append('\n') else out.spaceIfNeeded()
+                    if (fallbackDepth > 0) return
+                    if (inParagraph > 0) inParagraph--
+                    if (inParagraph == 0) flushParagraph()
+                    return
+                }
+                "tc" -> {
+                    if (fallbackDepth > 0) return
+                    val target = cell
+                    cell = null
+                    row?.add(target ?: ArrayList())
+                    spans = null
+                    return
+                }
+                "tr" -> {
+                    if (fallbackDepth > 0) return
+                    val target = row
+                    row = null
+                    if (target != null) table?.add(target)
+                    return
+                }
+                "tbl" -> {
+                    if (fallbackDepth > 0) return
+                    val grid = table
+                    table = null
+                    if (grid != null && grid.isNotEmpty()) {
+                        blocks.add(Block.Table(grid))
+                        if (blocks.size > MAX_BLOCKS) throw TextTooLargeException(MAX_TEXT_CHARS)
+                    }
+                    return
                 }
             }
         }
+
+        private fun push(span: Span) {
+            if (span.text.isEmpty()) return
+            val target = cell ?: spans ?: return
+            target.add(span)
+        }
+
+        private fun flushParagraph() {
+            val target = spans
+            spans = null
+            if (target == null) return
+            val cleaned = target.filter { it.text.isNotEmpty() }
+            if (cleaned.isEmpty()) return
+            val openCell = cell
+            if (openCell != null) {
+                openCell.addAll(cleaned)
+                return
+            }
+            blocks.add(Block.Paragraph(cleaned, paragraphStyle, align, bullet))
+            if (blocks.size > MAX_BLOCKS) throw TextTooLargeException(MAX_TEXT_CHARS)
+        }
+
+        fun finish(): List<Block> {
+            flushParagraph()
+            if (blocks.isEmpty()) throw EmptyException()
+            return blocks
+        }
+
+        private fun styleOf(value: String?): ParagraphStyle {
+            val name = value?.lowercase(Locale.US) ?: return ParagraphStyle.BODY
+            return when {
+                "title" in name -> ParagraphStyle.TITLE
+                "subtitle" in name || "subheading" in name -> ParagraphStyle.SUBHEADING
+                "heading" in name -> ParagraphStyle.HEADING
+                "quote" in name -> ParagraphStyle.QUOTE
+                else -> ParagraphStyle.BODY
+            }
+        }
+
+        private fun isFalse(value: String?): Boolean =
+            value != null && (value == "0" || value.equals("false", ignoreCase = true))
     }
 
     // --- Excel (.xlsx/.xlsm) ----------------------------------------------
 
     private data class SheetRef(val name: String, val relationId: String)
-    private data class CellStyle(val isDate: Boolean, val hasTime: Boolean)
 
-    private fun readXlsx(file: File): String {
+    /** Date formats plus the bold flag of a cell style, indexed by style id. */
+    private data class CellStyle(val isDate: Boolean, val hasTime: Boolean, val bold: Boolean)
+
+    private fun readXlsx(file: File): List<Sheet> {
         ZipFile(file).use { zip ->
             val budget = ByteBudget(MAX_PACKAGE_BYTES)
             val workbook = readWorkbook(zip, budget)
@@ -243,25 +453,22 @@ object DocumentText {
             val relations = readRelations(zip, budget)
             val shared = readSharedStrings(zip, budget)
             val styles = readStyles(zip, budget)
-            val out = BoundedText(MAX_TEXT_CHARS)
-            var written = 0
+            val out = ArrayList<Sheet>()
             for ((index, sheet) in workbook.sheets.withIndex()) {
                 // A missing or unparsable relationship table must not hide the
                 // whole workbook: fall back to the conventional sheet path.
                 val path = relations[sheet.relationId]?.let { resolveWorkbookTarget(it) }
                     ?: "xl/worksheets/sheet${index + 1}.xml"
                 if (zip.getEntry(path) == null) continue
-                if (workbook.sheets.size > 1) {
-                    out.newLineIfNeeded()
-                    out.append("===== ${sheet.name} =====\n")
-                }
-                zip.openBounded(path, budget).use { input ->
-                    parseXml(input, SheetHandler(shared, styles, out, workbook.date1904))
-                }
-                written++
+                val handler = SheetHandler(shared, styles, workbook.date1904)
+                zip.openBounded(path, budget).use { input -> parseXml(input, handler) }
+                // An empty sheet is skipped, not fatal: a workbook whose first
+                // tab is blank still has the data on its other tabs.
+                val rows = runCatching { handler.rows() }.getOrNull() ?: continue
+                out.add(Sheet(sheet.name, rows, handler.widths()))
             }
-            if (written == 0) throw EmptyException()
-            return out.finish()
+            if (out.isEmpty()) throw EmptyException()
+            return out
         }
     }
 
@@ -274,16 +481,13 @@ object DocumentText {
             parseXml(input, object : DefaultHandler() {
                 override fun startElement(uri: String?, localName: String, qName: String?, attributes: Attributes?) {
                     if (localName == "workbookPr") {
-                        val value = attributes?.getValue("date1904")
+                        val value = attributes?.valueOfLocal("date1904")
                         date1904 = value == "1" || value.equals("true", ignoreCase = true)
                         return
                     }
                     if (localName != "sheet") return
-                    val name = attributes?.getValue("name")?.takeIf { it.isNotBlank() } ?: "Sheet"
-                    val rel = attributes?.getValue("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id")
-                        ?: attributes?.getValue("r:id")
-                        ?: attributes?.getValue("id")
-                        ?: ""
+                    val name = attributes?.valueOfLocal("name")?.takeIf { it.isNotBlank() } ?: "Sheet"
+                    val rel = attributes?.valueOfLocal("id") ?: ""
                     sheets.add(SheetRef(name, rel))
                 }
             })
@@ -298,8 +502,8 @@ object DocumentText {
             parseXml(input, object : DefaultHandler() {
                 override fun startElement(uri: String?, localName: String, qName: String?, attributes: Attributes?) {
                     if (localName != "Relationship") return
-                    val id = attributes?.getValue("Id") ?: return
-                    val target = attributes.getValue("Target") ?: return
+                    val id = attributes?.valueOfLocal("Id") ?: return
+                    val target = attributes.valueOfLocal("Target") ?: return
                     out[id] = target
                 }
             })
@@ -355,63 +559,96 @@ object DocumentText {
     private fun readStyles(zip: ZipFile, budget: ByteBudget): List<CellStyle> {
         if (zip.getEntry("xl/styles.xml") == null) return emptyList()
         val custom = HashMap<Int, String>()
-        val raw = ArrayList<Int>()
+        val fontBold = ArrayList<Boolean>()
+        val styleFont = ArrayList<Int>()
+        val styleFormat = ArrayList<Int>()
         zip.openBounded("xl/styles.xml", budget).use { input ->
             parseXml(input, object : DefaultHandler() {
                 private var inCellXfs = false
+                private var inFonts = false
+                private var inFont = false
+                private var fontIsBold = false
 
                 override fun startElement(uri: String?, localName: String, qName: String?, attributes: Attributes?) {
                     when (localName) {
                         "numFmt" -> {
-                            val id = attributes?.getValue("numFmtId")?.toIntOrNull() ?: return
-                            custom[id] = attributes?.getValue("formatCode") ?: ""
+                            val id = attributes?.valueOfLocal("numFmtId")?.toIntOrNull() ?: return
+                            custom[id] = attributes.valueOfLocal("formatCode") ?: ""
+                        }
+                        "fonts" -> inFonts = true
+                        "font" -> if (inFonts) {
+                            inFont = true
+                            fontIsBold = false
                         }
                         "cellXfs" -> inCellXfs = true
-                        "xf" -> if (inCellXfs) raw.add(attributes?.getValue("numFmtId")?.toIntOrNull() ?: 0)
+                        "b" -> if (inFont) {
+                            val value = attributes?.valueOfLocal("val")
+                            fontIsBold = !(value == "0" || value.equals("false", ignoreCase = true))
+                        }
+                        "xf" -> if (inCellXfs) {
+                            styleFormat.add(attributes?.valueOfLocal("numFmtId")?.toIntOrNull() ?: 0)
+                            styleFont.add(attributes?.valueOfLocal("fontId")?.toIntOrNull() ?: 0)
+                        }
                     }
                 }
 
                 override fun endElement(uri: String?, localName: String, qName: String?) {
-                    if (localName == "cellXfs") inCellXfs = false
+                    when (localName) {
+                        "font" -> if (inFont) {
+                            inFont = false
+                            fontBold.add(fontIsBold)
+                        }
+                        "fonts" -> inFonts = false
+                        "cellXfs" -> inCellXfs = false
+                    }
                 }
             })
         }
-        return raw.map { id ->
+        return styleFormat.mapIndexed { index, id ->
             val code = custom[id]
             val date = isDateFormat(id, code)
-            CellStyle(date, date && hasTimeFormat(id, code))
+            val font = fontBold.getOrElse(styleFont.getOrElse(index) { 0 }) { false }
+            CellStyle(date, date && hasTimeFormat(id, code), font)
         }
     }
 
     private class SheetHandler(
         private val shared: List<String>,
         private val styles: List<CellStyle>,
-        private val out: BoundedText,
         private val date1904: Boolean,
     ) : DefaultHandler() {
-        private val row = TreeMap<Int, String>()
+        private val out = ArrayList<List<Cell>>()
+        private val widths = HashMap<Int, Float>()
+        private val row = TreeMap<Int, Cell>()
         private var nextColumn = 0
         private var currentColumn = 0
         private var currentType = ""
         private var currentStyle = -1
-        private var currentValue = StringBuilder()
-        private var inlineValue = StringBuilder()
+        private val currentValue = StringBuilder()
+        private val inlineValue = StringBuilder()
         private var inValue = 0
         private var inInline = 0
         private var inInlineText = 0
+        private var skipped = 0
 
         override fun startElement(uri: String?, localName: String, qName: String?, attributes: Attributes?) {
             when (localName) {
                 "c" -> {
-                    currentColumn = cellColumn(attributes?.getValue("r")) ?: nextColumn
-                    currentType = attributes?.getValue("t") ?: ""
-                    currentStyle = attributes?.getValue("s")?.toIntOrNull() ?: -1
+                    currentColumn = cellColumn(attributes?.valueOfLocal("r")) ?: nextColumn
+                    currentType = attributes?.valueOfLocal("t") ?: ""
+                    currentStyle = attributes?.valueOfLocal("s")?.toIntOrNull() ?: -1
                     currentValue.setLength(0)
                     inlineValue.setLength(0)
                 }
                 "v" -> inValue++
                 "is" -> inInline++
                 "t" -> if (inInline > 0) inInlineText++
+                "col" -> {
+                    val min = attributes?.valueOfLocal("min")?.toIntOrNull() ?: return
+                    val max = attributes.valueOfLocal("max")?.toIntOrNull() ?: min
+                    val width = attributes.valueOfLocal("width")?.toFloatOrNull() ?: return
+                    for (column in min..minOf(max, MAX_SHEET_COLUMNS)) widths[column - 1] = width
+                }
             }
         }
 
@@ -428,8 +665,10 @@ object DocumentText {
                 "t" -> if (inInlineText > 0) inInlineText--
                 "is" -> if (inInline > 0) inInline--
                 "c" -> {
-                    val cellText = cellText()
-                    if (cellText.isNotBlank()) row[currentColumn] = cellText.replace('\n', ' ').replace('\t', ' ')
+                    if (currentColumn < MAX_SHEET_COLUMNS) {
+                        val value = cell()
+                        if (value.text.isNotEmpty()) row[currentColumn] = value
+                    }
                     nextColumn = currentColumn + 1
                     currentType = ""
                     currentStyle = -1
@@ -437,37 +676,53 @@ object DocumentText {
                     inlineValue.setLength(0)
                 }
                 "row" -> {
-                    flushRow()
+                    // A gap in the middle of a sheet is meaningful, but the
+                    // padding Excel leaves after the last row is not.
+                    if (row.isNotEmpty()) {
+                        val last = minOf(row.lastKey(), MAX_SHEET_COLUMNS - 1)
+                        out.add((0..last).map { row[it] ?: EMPTY_CELL })
+                    } else if (out.isNotEmpty() && skipped < 200) {
+                        skipped++
+                        out.add(emptyList())
+                    }
                     row.clear()
                     nextColumn = 0
+                    if (out.size > MAX_SHEET_ROWS) throw TextTooLargeException(MAX_TEXT_CHARS)
                 }
             }
         }
 
-        private fun cellText(): String {
+        private fun cell(): Cell {
             val raw = currentValue.toString()
-            return when (currentType) {
+            val style = styles.getOrNull(currentStyle)
+            val bold = style?.bold == true
+            val text = when (currentType) {
                 "s" -> raw.toIntOrNull()?.let { shared.getOrNull(it) } ?: ""
                 "inlineStr" -> inlineValue.toString().ifBlank { raw }
                 "b" -> if (raw.trim() == "1") "TRUE" else if (raw.isNotBlank()) "FALSE" else ""
                 "str", "e" -> raw
-                else -> {
-                    val style = styles.getOrNull(currentStyle)
-                    if (style?.isDate == true) formatExcelDate(raw, style.hasTime, date1904) ?: raw else raw
-                }
+                else -> if (style?.isDate == true) formatExcelDate(raw, style.hasTime, date1904) ?: raw else raw
             }.trim()
+            val numeric = currentType.isEmpty() && text.isNotEmpty() &&
+                text.replace(",", "").replace("%", "").toDoubleOrNull() != null
+            return Cell(text, bold, numeric)
         }
 
-        private fun flushRow() {
-            if (row.isEmpty()) return
-            val last = row.lastKey()
-            for (column in 0..last) {
-                if (column > 0) out.append('\t')
-                row[column]?.let { out.append(it) }
-            }
-            out.append('\n')
+        fun rows(): List<List<Cell>> {
+            var last = out.size
+            while (last > 0 && out[last - 1].all { it.text.isEmpty() }) last--
+            if (last == 0) throw EmptyException()
+            return out.subList(0, last)
+        }
+
+        fun widths(): List<Float> {
+            if (widths.isEmpty()) return emptyList()
+            val count = (widths.keys.maxOrNull() ?: return emptyList()) + 1
+            return (0 until count).map { widths[it] ?: 0f }
         }
     }
+
+    private val EMPTY_CELL = Cell("")
 
     private fun cellColumn(ref: String?): Int? {
         if (ref.isNullOrBlank()) return null
@@ -540,13 +795,21 @@ object DocumentText {
             if (date1904) set(1904, 0, 1) else set(1899, 11, 30)
             timeInMillis += millis
         }
-        val pattern = if (hasTime) "yyyy-MM-dd HH:mm:ss" else "yyyy-MM-dd"
+        val pattern = if (hasTime) "yyyy-MM-dd HH:mm" else "yyyy-MM-dd"
         return SimpleDateFormat(pattern, Locale.US).apply {
             timeZone = TimeZone.getTimeZone("UTC")
         }.format(calendar.time)
     }
 
     // --- OOXML plumbing ----------------------------------------------------
+
+    private fun Attributes.valueOfLocal(name: String): String? {
+        for (i in 0 until length) {
+            val q = getQName(i) ?: continue
+            if (q == name || q.endsWith(":$name")) return getValue(i)
+        }
+        return null
+    }
 
     private class ByteBudget(var remaining: Long)
 
@@ -697,49 +960,6 @@ object DocumentText {
             val left = budget ?: return
             left.remaining -= bytes
             if (left.remaining < 0) throw SourceTooLargeException(MAX_PACKAGE_BYTES.toInt())
-        }
-    }
-
-    private class BoundedText(private val limit: Int) {
-        private val builder = StringBuilder()
-
-        fun append(value: Char) {
-            requireRoom(1)
-            builder.append(value)
-        }
-
-        fun append(value: String) {
-            requireRoom(value.length)
-            builder.append(value)
-        }
-
-        fun append(chars: CharArray, start: Int, length: Int) {
-            requireRoom(length)
-            builder.append(chars, start, length)
-        }
-
-        fun newLineIfNeeded() {
-            if (builder.isNotEmpty() && builder.last() != '\n') append('\n')
-        }
-
-        fun spaceIfNeeded() {
-            if (builder.isNotEmpty() && !builder.last().isWhitespace()) append(' ')
-        }
-
-        fun trimEndSpaces() {
-            while (builder.isNotEmpty() && (builder.last() == ' ' || builder.last() == '\t')) {
-                builder.setLength(builder.length - 1)
-            }
-        }
-
-        fun finish(): String {
-            val text = builder.toString().trim()
-            if (text.isBlank()) throw EmptyException()
-            return text
-        }
-
-        private fun requireRoom(extra: Int) {
-            if (builder.length + extra > limit) throw TextTooLargeException(limit)
         }
     }
 }

@@ -53,11 +53,14 @@ class TabState(val id: String) {
     var editor: TextFieldValue by mutableStateOf(TextFieldValue(""))
     var isDirty: Boolean by mutableStateOf(false)
 
-    /** Word/Excel/PDF text: the original file is a source, never a save target. */
+    /** A document or picture tab: the original file is a source, never a save target. */
     var readOnly: Boolean by mutableStateOf(false)
 
-    /** Set for a picture tab: the editor surface shows the image, not text. */
-    var imageUri: String? by mutableStateOf(null)
+    /**
+     * Set for a document preview tab (Word, Excel, PDF, picture): the surface
+     * draws the file itself and the text buffer stays empty.
+     */
+    var view: DocumentText.View? by mutableStateOf(null)
     var mdPreview: Boolean by mutableStateOf(false)
     var docRtl: Boolean by mutableStateOf(false)
 
@@ -102,7 +105,7 @@ class TabState(val id: String) {
         docRtl = docRtl,
         scrollY = scrollY,
         readOnly = readOnly,
-        image = imageUri != null,
+        view = view,
     )
 }
 
@@ -466,10 +469,12 @@ class EditorViewModel : ViewModel() {
             tab.docRtl = record.docRtl
             tab.scrollY = record.scrollY
             tab.readOnly = record.readOnly
-            if (record.image) {
-                tab.imageUri = record.uri
-                tab.hydrated = true
-            }
+            // A manifest written before previews existed has no view at all:
+            // its Word/Excel/PDF/picture tab would be hydrated as text, which is
+            // the one thing a document tab must never do. The title carries the
+            // suffix, so the preview kind is recoverable from it.
+            tab.view = record.view ?: DocumentText.view(record.title, null)
+            if (tab.view != null) tab.hydrated = true
             _tabs.add(tab)
         }
         if (_tabs.isEmpty()) {
@@ -499,7 +504,8 @@ class EditorViewModel : ViewModel() {
      */
     private fun hydrate(tab: TabState) {
         if (tab.hydrated || tab.loading) return
-        if (tab.imageUri != null) {
+        if (tab.view != null) {
+            // A document preview draws the file itself; there is no text to read.
             tab.hydrated = true
             return
         }
@@ -562,7 +568,7 @@ class EditorViewModel : ViewModel() {
      * the target afterwards is how an opened file used to land in -- and wipe --
      * whichever tab happened to be active when the read finished.
      */
-    fun setDocument(tabId: String, uri: Uri?, newTitle: String, text: String, readOnly: Boolean = false, image: Boolean = false) {
+    fun setDocument(tabId: String, uri: Uri?, newTitle: String, text: String, readOnly: Boolean = false, view: DocumentText.View? = null) {
         val tab = _tabs.firstOrNull { it.id == tabId } ?: return
         retireDraft(tab)
         tab.loadToken++
@@ -574,7 +580,7 @@ class EditorViewModel : ViewModel() {
         tab.charCount = text.length
         tab.isDirty = false
         tab.readOnly = readOnly
-        tab.imageUri = if (image) uri?.toString() else null
+        tab.view = view
         tab.hydrated = true
         tab.fresh = true
         tab.forceSourceMode = false
@@ -597,7 +603,7 @@ class EditorViewModel : ViewModel() {
      * Returns the new tab id, or null when the tab budget refuses another tab
      * (the caller then leaves both the strip and the file untouched).
      */
-    fun openInNewTab(uri: Uri?, newTitle: String, text: String, readOnly: Boolean = false, image: Boolean = false): String? {
+    fun openInNewTab(uri: Uri?, newTitle: String, text: String, readOnly: Boolean = false, view: DocumentText.View? = null): String? {
         if (!TabBudget.canAccept(records(), text.length)) return null
         val tab = TabState(nextId())
         tab.hydrated = true
@@ -605,7 +611,7 @@ class EditorViewModel : ViewModel() {
         _tabs.add(tab)
         activeTabId = tab.id
         home = false
-        setDocument(tab.id, uri, newTitle, text, readOnly, image)
+        setDocument(tab.id, uri, newTitle, text, readOnly, view)
         return tab.id
     }
 
@@ -641,7 +647,7 @@ class EditorViewModel : ViewModel() {
      */
     suspend fun awaitTextOf(tabId: String): String? {
         val tab = _tabs.firstOrNull { it.id == tabId } ?: return null
-        if (tab.imageUri != null) return ""
+        if (tab.view != null) return ""
         if (tab.hydrated) return tab.editor.text
         val draft = withContext(Dispatchers.IO) { readDraft(tab) }
         if (!_tabs.contains(tab)) return null

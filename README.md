@@ -41,15 +41,21 @@ If you need a readable text-only copy, press and hold the floppy icon and choose
 
 ## Word, Excel, PDF, and pictures
 
-Hermes can open modern Word (`.docx`), modern Excel (`.xlsx`), and PDF files through the same Open button, the Recent page, or another app's **Open with** menu. Their text is extracted on the device; nothing is uploaded.
+Hermes opens modern Word (`.docx`), modern Excel (`.xlsx`), PDF files and pictures through the same Open button, the Recent page, or another app's **Open with** menu. Everything is read on the device; nothing is uploaded.
 
-These documents open as **read-only text**. Word paragraphs and tables, Excel rows and sheets, and PDF page text are shown in the editor so you can read, search, select, and copy them. **Save** on one of these tabs opens **Save as…**, so the original `.docx`, `.xlsx`, or `.pdf` is never replaced by plain text.
+Each one opens the way it looks, not as extracted text:
 
-- Scanned PDFs have no text layer; Hermes reports that no readable text was found.
+- **PDF** — real pages, drawn one at a time as you scroll. Text stays selectable-looking and the page keeps its own layout, fonts and images. Files up to **200 MB** are parsed from disk instead of memory, so a big PDF does not exhaust the phone.
+- **Word** — headings, bold/italic/underline runs, bullet lists, alignment and tables, laid out the way the document set them.
+- **Excel** — a cell grid with the sheet tabs, numeric cells right-aligned, bold cells kept bold, and each sheet's own column widths.
+- **Pictures** — JPEG, PNG, GIF, WebP, BMP, HEIC/HEIF shown as a preview at full width.
+
+These tabs are **read-only**: their body is the document itself, not an editable buffer, and **Save** / **Save as…** / **Export** point at a new `.txt` or `.md` file so the original `.docx`, `.xlsx` or `.pdf` is never touched.
+
+- There is **no OCR**: a scanned PDF or a photo of text is shown as a picture, not read as characters.
 - Password-protected PDFs are not opened.
 - Legacy binary formats (`.doc`, `.xls`, `.ppt`) are not supported.
-- PDF files up to **200 MB** open through on-disk parsing; pictures open in a read-only preview with no OCR.
-- Very large documents are refused instead of risking the app being killed.
+- A document that exceeds the size or page limits is refused instead of risking the app being killed.
 
 ## Find, Undo, and Redo
 
@@ -118,14 +124,10 @@ Each tab keeps its own draft, undo history, scroll position, Markdown preview st
 
 Up to ten documents can stay open, and the app refuses new tabs once the combined text approaches its memory budget, rather than letting Android kill the app while you type.
 
-## Pictures
-
-Pictures open as a **read-only preview** in their own tab. Hermes supports JPEG, PNG, WebP, GIF (first frame), BMP, HEIC/HEIF (on devices that can decode it), shrinks large photos for display, and never modifies or saves over the original image. There is no text recognition; the tab only shows the picture.
-
 ## Current version
 
-- **Version:** 1.9.0
-- **Version code:** 19
+- **Version:** 1.9.1
+- **Version code:** 20
 - **Package:** `com.asoraksh.hermeseditor`
 
 ## Independent project notice
