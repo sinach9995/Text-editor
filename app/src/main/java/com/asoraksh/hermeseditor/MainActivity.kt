@@ -80,8 +80,8 @@ class MainActivity : ComponentActivity() {
             "application/pdf",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            "application/msword",
-            "application/vnd.ms-excel",
+            "application/vnd.ms-word.document.macroenabled.12",
+            "application/vnd.ms-excel.sheet.macroenabled.12",
         )
     }
 
@@ -110,7 +110,15 @@ class MainActivity : ComponentActivity() {
         if (uri.scheme == "file") ownedImportFile(uri)?.let { java.io.FileInputStream(it) }
         else contentResolver.openInputStream(uri)
 
+    @Volatile
     private var pdfInitialized = false
+
+    private fun ensurePdfInitialized() {
+        if (!pdfInitialized) {
+            PdfText.initialize(this)
+            pdfInitialized = true
+        }
+    }
 
     /**
      * Reads a text file or extracts the readable text of a Word, Excel or PDF
@@ -126,8 +134,7 @@ class MainActivity : ComponentActivity() {
         }
         if (format == DocumentText.Format.UNSUPPORTED) throw DocumentText.UnsupportedException()
         if (format == DocumentText.Format.PDF && !pdfInitialized) {
-            PdfText.initialize(this)
-            pdfInitialized = true
+            ensurePdfInitialized()
         }
         ownedImportFile(uri)?.let { return DocumentText.extract(it, name, mime) }
         val suffix = name.substringAfterLast('.', "bin").take(8)
@@ -266,7 +273,8 @@ class MainActivity : ComponentActivity() {
         val sourceName = displayName(source)
         val mime = runCatching { contentResolver.getType(source) }.getOrNull()
         val rich = DocumentText.isRichDocument(sourceName, mime)
-        val cachedFile = if (!persistedRead) ImportedFiles.targetFile(importsDir, key, sourceName) else null
+        val cacheName = if (rich) DocumentText.cacheName(sourceName, mime) else sourceName
+        val cachedFile = if (!persistedRead) ImportedFiles.targetFile(importsDir, key, cacheName) else null
         val cachedUri = cachedFile?.let { Uri.fromFile(it) }
         // An already-open file is jumped to, never opened twice: two tabs on one
         // file would save over each other with stale text.
@@ -292,7 +300,7 @@ class MainActivity : ComponentActivity() {
                                 ?: throw java.io.IOException("Could not open input stream")
                             ImportedFiles.copyAtomic(cachedFile, input, DocumentText.MAX_SOURCE_BYTES)
                             createdCache = true
-                            cachedUri to readDocumentText(cachedUri, sourceName)
+                            cachedUri to readDocumentText(cachedUri, cacheName)
                         } else {
                             val text = readDocumentText(source, sourceName)
                             ImportedFiles.writeAtomic(cachedFile, text)
@@ -494,11 +502,20 @@ class MainActivity : ComponentActivity() {
 
     private fun writeTabToUri(uri: Uri, saveAs: Boolean) {
         val tabId = takeSaveTabId()
-        // The UI already routes Save to Save As, but a stale button or a future
-        // caller must not be able to write text over a .docx/.xlsx/.pdf.
-        if (!saveAs && vm.tabs.firstOrNull { it.id == tabId }?.readOnly == true) {
-            fallbackSaveAsAfterDenied(null)
-            return
+        val tab = vm.tabs.firstOrNull { it.id == tabId }
+        // The UI already routes Save to Save As, but a stale button, a restore,
+        // or a Save As target that is itself a .docx/.pdf must not be written
+        // with plain text. A rich document is a source, never a destination.
+        if (tab?.readOnly == true) {
+            val targetFormat = DocumentText.format(
+                displayName(uri),
+                runCatching { contentResolver.getType(uri) }.getOrNull(),
+            )
+            val sameSource = tab.uri?.let { documentKey(it) == documentKey(uri) } == true
+            if (!saveAs || sameSource || DocumentText.isRichFormat(targetFormat)) {
+                notifyMessage(getString(R.string.err_doc_save_target))
+                return
+            }
         }
         takePersistablePermissions(uri)
         lifecycleScope.launch {
@@ -1021,7 +1038,7 @@ class MainActivity : ComponentActivity() {
         MaterialTheme(colorScheme = colors) {
             val showingRecent = vm.home && !showOnboarding
             val versionName = remember {
-                try { packageManager.getPackageInfo(packageName, 0).versionName ?: "1.7.1" } catch (_: Exception) { "1.7.1" }
+                try { packageManager.getPackageInfo(packageName, 0).versionName ?: "1.8.0" } catch (_: Exception) { "1.8.0" }
             }
             BackHandler {
                 when {

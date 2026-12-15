@@ -16,8 +16,26 @@ class DocumentTextTest {
         assertEquals(DocumentText.Format.XLSX, DocumentText.format("sheet.xlsx", null))
         assertEquals(DocumentText.Format.PDF, DocumentText.format(null, "application/pdf"))
         assertEquals(DocumentText.Format.TEXT, DocumentText.format("readme.md", null))
+        assertEquals(DocumentText.Format.TEXT, DocumentText.format("README", null))
+        assertEquals(DocumentText.Format.TEXT, DocumentText.format(null, "application/octet-stream"))
         assertEquals(DocumentText.Format.UNSUPPORTED, DocumentText.format("old.doc", null))
         assertTrue(DocumentText.isRichDocument("a.pdf", null))
+        assertEquals("Invoice.pdf", DocumentText.cacheName("Invoice", "application/pdf"))
+    }
+
+    @Test
+    fun rejectsDoctypeBeforeParsing() {
+        val file = zip(
+            "word/document.xml" to """
+                <?xml version="1.0"?>
+                <!DOCTYPE lolz [<!ENTITY lol "lol"><!ENTITY lol2 "&lol;&lol;&lol;&lol;">]>
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:body><w:p><w:r><w:t>&lol2;</w:t></w:r></w:p></w:body>
+                </w:document>
+            """.trimIndent()
+        )
+        val error = runCatching { DocumentText.extract(file, "bomb.docx", null) }.exceptionOrNull()
+        assertTrue(error is DocumentText.UnsupportedException)
     }
 
     @Test

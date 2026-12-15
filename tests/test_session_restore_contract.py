@@ -258,7 +258,8 @@ check("the manifest accepts Word, Excel and PDF from other apps",
       and 'wordprocessingml.document' in MANIFEST_XML
       and 'spreadsheetml.sheet' in MANIFEST_XML)
 check("the document reader initialises PDFBox before parsing",
-      "PdfText.initialize(this)" in rich and "DocumentText.extract(" in rich)
+      "ensurePdfInitialized()" in rich and "PdfText.initialize(this)" in MAIN
+      and "DocumentText.extract(" in rich)
 
 # --- First-time CreateDocument save crash & 0-byte prevention ----------
 open_stream = body(MAIN, "private fun openWritableStream(")

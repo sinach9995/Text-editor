@@ -673,6 +673,9 @@ class EditorViewModel : ViewModel() {
         // next tab to take that id adopted the text.
         if (_tabs.isEmpty()) return
         val tab = activeTab
+        // The field is readOnly, but accessibility/paste paths can still call
+        // this; extracted Word/Excel/PDF text must never become editable state.
+        if (tab.readOnly) return
         val changed = newValue.text != tab.editor.text
         tab.history.record(snapshotOf(tab), of(newValue), android.os.SystemClock.uptimeMillis(), allowCoalescing = allowCoalescing)
         historyTick++
@@ -690,6 +693,7 @@ class EditorViewModel : ViewModel() {
 
     fun undo(): Boolean {
         val tab = activeTab
+        if (tab.readOnly) return false
         val target = tab.history.undo(snapshotOf(tab)) ?: return false
         tab.editor = TextFieldValue(target.text, TextRange(target.start, target.end))
         historyTick++
@@ -699,6 +703,7 @@ class EditorViewModel : ViewModel() {
 
     fun redo(): Boolean {
         val tab = activeTab
+        if (tab.readOnly) return false
         val target = tab.history.redo(snapshotOf(tab)) ?: return false
         tab.editor = TextFieldValue(target.text, TextRange(target.start, target.end))
         historyTick++

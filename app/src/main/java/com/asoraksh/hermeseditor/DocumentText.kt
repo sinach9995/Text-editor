@@ -3,6 +3,7 @@ package com.asoraksh.hermeseditor
 import org.xml.sax.Attributes
 import org.xml.sax.InputSource
 import org.xml.sax.helpers.DefaultHandler
+import java.io.BufferedInputStream
 import java.io.File
 import java.io.FilterInputStream
 import java.io.IOException
@@ -16,6 +17,7 @@ import java.util.TreeMap
 import java.util.zip.ZipException
 import java.util.zip.ZipFile
 import javax.xml.parsers.SAXParserFactory
+import kotlin.math.roundToLong
 
 /**
  * Local text extraction for documents the editor cannot edit in place.
@@ -36,6 +38,7 @@ object DocumentText {
     const val MAX_TEXT_CHARS: Int = 2_000_000
 
     private const val MAX_ENTRY_BYTES: Int = 32 * 1024 * 1024
+    private const val MAX_PACKAGE_BYTES: Long = 64L * 1024 * 1024
     private const val MAX_PDF_PAGES: Int = 300
 
     open class DocumentReadException(message: String) : Exception(message)
@@ -54,6 +57,8 @@ object DocumentText {
             "pdf" -> return Format.PDF
             "txt", "md", "markdown", "text", "csv", "tsv", "log", "json", "xml" -> return Format.TEXT
             "doc", "xls", "ppt", "pptx" -> return Format.UNSUPPORTED
+            "jpg", "jpeg", "png", "gif", "webp", "heic", "mp3", "m4a", "wav", "mp4", "mkv",
+            "zip", "gz", "tar", "rar", "7z", "apk", "exe", "so", "bin" -> return Format.UNSUPPORTED
         }
         return when (mime?.lowercase(Locale.US)) {
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -64,12 +69,31 @@ object DocumentText {
             "application/msword", "application/vnd.ms-excel",
             "application/vnd.ms-powerpoint",
             "application/vnd.openxmlformats-officedocument.presentationml.presentation" -> Format.UNSUPPORTED
-            else -> if (mime?.startsWith("text/", ignoreCase = true) == true) Format.TEXT else Format.UNSUPPORTED
+            // Unknown extensions and octet-stream are ordinary text: refusing
+            // them would regress every README, LICENSE or config.ini that used
+            // to open. Media types are the only unknown family still refused,
+            // because binary pixels/audio would just render as noise.
+            else -> if (mime?.startsWith("image/") == true || mime?.startsWith("audio/") == true ||
+                mime?.startsWith("video/") == true
+            ) Format.UNSUPPORTED else Format.TEXT
         }
     }
 
-    fun isRichDocument(name: String?, mime: String?): Boolean =
-        format(name, mime) in setOf(Format.DOCX, Format.XLSX, Format.PDF)
+    fun isRichFormat(format: Format): Boolean =
+        format == Format.DOCX || format == Format.XLSX || format == Format.PDF
+
+    fun isRichDocument(name: String?, mime: String?): Boolean = isRichFormat(format(name, mime))
+
+    /** A cached rich document needs a real extension so a restart can parse it again. */
+    fun cacheName(name: String, mime: String?): String {
+        val extension = when (format(name, mime)) {
+            Format.DOCX -> ".docx"
+            Format.XLSX -> ".xlsx"
+            Format.PDF -> ".pdf"
+            else -> return name
+        }
+        return if (name.endsWith(extension, ignoreCase = true)) name else name + extension
+    }
 
     fun defaultName(mime: String?): String = when (format(null, mime)) {
         Format.DOCX -> "Document.docx"
@@ -105,21 +129,30 @@ object DocumentText {
     private fun readDocx(file: File): String {
         val out = BoundedText(MAX_TEXT_CHARS)
         ZipFile(file).use { zip ->
-            zip.openBounded("word/document.xml").use { input -> parseXml(input, WordHandler(out)) }
+            val budget = ByteBudget(MAX_PACKAGE_BYTES)
+            zip.openBounded("word/document.xml", budget).use { input -> parseXml(input, WordHandler(out)) }
         }
         return out.finish()
     }
 
     private class WordHandler(private val out: BoundedText) : DefaultHandler() {
         private var textDepth = 0
+        private var runDepth = 0
+        private var fallbackDepth = 0
         private var tableDepth = 0
         private var cellDepth = 0
         private var firstCell = true
 
         override fun startElement(uri: String?, localName: String, qName: String?, attributes: Attributes?) {
+            if (localName == "Fallback") {
+                fallbackDepth++
+                return
+            }
+            if (fallbackDepth > 0) return
             when (localName) {
+                "r" -> runDepth++
                 "t" -> textDepth++
-                "tab" -> out.append('\t')
+                "tab" -> if (runDepth > 0) out.append('\t')
                 "br", "cr" -> out.append('\n')
                 "tbl" -> {
                     tableDepth++
@@ -141,12 +174,18 @@ object DocumentText {
         }
 
         override fun characters(ch: CharArray, start: Int, length: Int) {
-            if (textDepth > 0) out.append(ch, start, length)
+            if (textDepth > 0 && fallbackDepth == 0) out.append(ch, start, length)
         }
 
         override fun endElement(uri: String?, localName: String, qName: String?) {
+            if (localName == "Fallback") {
+                if (fallbackDepth > 0) fallbackDepth--
+                return
+            }
+            if (fallbackDepth > 0) return
             when (localName) {
                 "t" -> if (textDepth > 0) textDepth--
+                "r" -> if (runDepth > 0) runDepth--
                 "tc" -> if (cellDepth > 0) cellDepth--
                 "tr" -> {
                     out.trimEndSpaces()
@@ -171,23 +210,25 @@ object DocumentText {
 
     private fun readXlsx(file: File): String {
         ZipFile(file).use { zip ->
-            val sheets = readWorkbook(zip)
-            if (sheets.isEmpty()) throw EmptyException()
-            val relations = readRelations(zip)
-            val shared = readSharedStrings(zip)
-            val styles = readStyles(zip)
+            val budget = ByteBudget(MAX_PACKAGE_BYTES)
+            val workbook = readWorkbook(zip, budget)
+            if (workbook.sheets.isEmpty()) throw EmptyException()
+            val relations = readRelations(zip, budget)
+            val shared = readSharedStrings(zip, budget)
+            val styles = readStyles(zip, budget)
             val out = BoundedText(MAX_TEXT_CHARS)
             var written = 0
-            for ((index, sheet) in sheets.withIndex()) {
-                val target = relations[sheet.relationId] ?: "worksheets/sheet${index + 1}.xml"
+            for ((index, sheet) in workbook.sheets.withIndex()) {
+                val target = relations[sheet.relationId]
+                if (target == null) continue
                 val path = resolveWorkbookTarget(target)
                 if (zip.getEntry(path) == null) continue
-                if (sheets.size > 1) {
+                if (workbook.sheets.size > 1) {
                     out.newLineIfNeeded()
                     out.append("===== ${sheet.name} =====\n")
                 }
-                zip.openBounded(path).use { input ->
-                    parseXml(input, SheetHandler(shared, styles, out))
+                zip.openBounded(path, budget).use { input ->
+                    parseXml(input, SheetHandler(shared, styles, out, workbook.date1904))
                 }
                 written++
             }
@@ -196,11 +237,19 @@ object DocumentText {
         }
     }
 
-    private fun readWorkbook(zip: ZipFile): List<SheetRef> {
+    private data class Workbook(val sheets: List<SheetRef>, val date1904: Boolean)
+
+    private fun readWorkbook(zip: ZipFile, budget: ByteBudget): Workbook {
         val sheets = ArrayList<SheetRef>()
-        zip.openBounded("xl/workbook.xml").use { input ->
+        var date1904 = false
+        zip.openBounded("xl/workbook.xml", budget).use { input ->
             parseXml(input, object : DefaultHandler() {
                 override fun startElement(uri: String?, localName: String, qName: String?, attributes: Attributes?) {
+                    if (localName == "workbookPr") {
+                        val value = attributes?.getValue("date1904")
+                        date1904 = value == "1" || value.equals("true", ignoreCase = true)
+                        return
+                    }
                     if (localName != "sheet") return
                     val name = attributes?.getValue("name")?.takeIf { it.isNotBlank() } ?: "Sheet"
                     val rel = attributes?.getValue("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id")
@@ -211,12 +260,13 @@ object DocumentText {
                 }
             })
         }
-        return sheets
+        return Workbook(sheets, date1904)
     }
 
-    private fun readRelations(zip: ZipFile): Map<String, String> {
+    private fun readRelations(zip: ZipFile, budget: ByteBudget): Map<String, String> {
+        if (zip.getEntry("xl/_rels/workbook.xml.rels") == null) return emptyMap()
         val out = HashMap<String, String>()
-        zip.openBounded("xl/_rels/workbook.xml.rels").use { input ->
+        zip.openBounded("xl/_rels/workbook.xml.rels", budget).use { input ->
             parseXml(input, object : DefaultHandler() {
                 override fun startElement(uri: String?, localName: String, qName: String?, attributes: Attributes?) {
                     if (localName != "Relationship") return
@@ -229,10 +279,11 @@ object DocumentText {
         return out
     }
 
-    private fun readSharedStrings(zip: ZipFile): List<String> {
+    private fun readSharedStrings(zip: ZipFile, budget: ByteBudget): List<String> {
         if (zip.getEntry("xl/sharedStrings.xml") == null) return emptyList()
         val out = ArrayList<String>()
-        zip.openBounded("xl/sharedStrings.xml").use { input ->
+        var totalChars = 0
+        zip.openBounded("xl/sharedStrings.xml", budget).use { input ->
             parseXml(input, object : DefaultHandler() {
                 private val current = StringBuilder()
                 private var inItem = 0
@@ -251,7 +302,11 @@ object DocumentText {
                 }
 
                 override fun characters(ch: CharArray, start: Int, length: Int) {
-                    if (inText > 0) current.append(ch, start, length)
+                    if (inText > 0) {
+                        totalChars += length
+                        if (totalChars > MAX_TEXT_CHARS) throw TextTooLargeException(MAX_TEXT_CHARS)
+                        current.append(ch, start, length)
+                    }
                 }
 
                 override fun endElement(uri: String?, localName: String, qName: String?) {
@@ -269,11 +324,11 @@ object DocumentText {
         return out
     }
 
-    private fun readStyles(zip: ZipFile): List<CellStyle> {
+    private fun readStyles(zip: ZipFile, budget: ByteBudget): List<CellStyle> {
         if (zip.getEntry("xl/styles.xml") == null) return emptyList()
         val custom = HashMap<Int, String>()
         val raw = ArrayList<Int>()
-        zip.openBounded("xl/styles.xml").use { input ->
+        zip.openBounded("xl/styles.xml", budget).use { input ->
             parseXml(input, object : DefaultHandler() {
                 private var inCellXfs = false
 
@@ -304,6 +359,7 @@ object DocumentText {
         private val shared: List<String>,
         private val styles: List<CellStyle>,
         private val out: BoundedText,
+        private val date1904: Boolean,
     ) : DefaultHandler() {
         private val row = TreeMap<Int, String>()
         private var nextColumn = 0
@@ -369,7 +425,7 @@ object DocumentText {
                 "str", "e" -> raw
                 else -> {
                     val style = styles.getOrNull(currentStyle)
-                    if (style?.isDate == true) formatExcelDate(raw, style.hasTime) ?: raw else raw
+                    if (style?.isDate == true) formatExcelDate(raw, style.hasTime, date1904) ?: raw else raw
                 }
             }.trim()
         }
@@ -447,13 +503,13 @@ object DocumentText {
         return out.toString()
     }
 
-    private fun formatExcelDate(raw: String, hasTime: Boolean): String? {
+    private fun formatExcelDate(raw: String, hasTime: Boolean, date1904: Boolean): String? {
         val serial = raw.trim().toDoubleOrNull() ?: return null
         if (serial < 0 || serial > 2_958_465) return null
-        val millis = (serial * 86_400_000.0).toLong()
+        val millis = (serial * 86_400_000.0).roundToLong()
         val calendar = GregorianCalendar(TimeZone.getTimeZone("UTC")).apply {
             clear()
-            set(1899, 11, 30)
+            if (date1904) set(1904, 0, 1) else set(1899, 11, 30)
             timeInMillis += millis
         }
         val pattern = if (hasTime) "yyyy-MM-dd HH:mm:ss" else "yyyy-MM-dd"
@@ -464,14 +520,27 @@ object DocumentText {
 
     // --- OOXML plumbing ----------------------------------------------------
 
-    private fun ZipFile.openBounded(path: String): InputStream {
+    private class ByteBudget(var remaining: Long)
+
+    private fun ZipFile.openBounded(path: String, budget: ByteBudget? = null): InputStream {
         val entry = getEntry(path) ?: throw UnsupportedException()
         if (entry.isDirectory) throw UnsupportedException()
         if (entry.size > MAX_ENTRY_BYTES) throw SourceTooLargeException(MAX_ENTRY_BYTES)
-        return BoundedInputStream(getInputStream(entry), MAX_ENTRY_BYTES)
+        return BoundedInputStream(getInputStream(entry), MAX_ENTRY_BYTES, budget)
     }
 
     private fun parseXml(input: InputStream, handler: DefaultHandler) {
+        val buffered = if (input is BufferedInputStream) input else BufferedInputStream(input, 8192)
+        val head = ByteArray(4096)
+        buffered.mark(head.size + 1)
+        val read = buffered.read(head)
+        buffered.reset()
+        // The platform SAX factory ignores disallow-doctype-decl on some API
+        // levels, so refuse a document type declaration before parsing. OOXML
+        // never needs one, and this is what stops entity-expansion bombs.
+        if (read > 0 && String(head, 0, read, Charsets.ISO_8859_1).contains("<!DOCTYPE", ignoreCase = true)) {
+            throw UnsupportedException()
+        }
         val factory = SAXParserFactory.newInstance()
         factory.isNamespaceAware = true
         runCatching { factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
@@ -480,10 +549,14 @@ object DocumentText {
         val reader = factory.newSAXParser().xmlReader
         reader.contentHandler = handler
         reader.entityResolver = org.xml.sax.EntityResolver { _, _ -> InputSource(StringReader("")) }
-        reader.parse(InputSource(input))
+        reader.parse(InputSource(buffered))
     }
 
-    private class BoundedInputStream(input: InputStream, private val limit: Int) : FilterInputStream(input) {
+    private class BoundedInputStream(
+        input: InputStream,
+        private val limit: Int,
+        private val budget: ByteBudget? = null,
+    ) : FilterInputStream(input) {
         private var total = 0L
 
         override fun read(): Int {
@@ -491,17 +564,27 @@ object DocumentText {
             if (value >= 0) {
                 total++
                 if (total > limit) throw SourceTooLargeException(limit)
+                charge(1)
             }
             return value
         }
 
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-            val read = super.read(buffer, offset, length)
+            val allowed = budget?.let { budget.remaining.coerceAtMost(length.toLong()).toInt() } ?: length
+            if (allowed <= 0) throw SourceTooLargeException(MAX_PACKAGE_BYTES.toInt())
+            val read = super.read(buffer, offset, allowed)
             if (read > 0) {
                 total += read
                 if (total > limit) throw SourceTooLargeException(limit)
+                charge(read)
             }
             return read
+        }
+
+        private fun charge(bytes: Int) {
+            val left = budget ?: return
+            left.remaining -= bytes
+            if (left.remaining < 0) throw SourceTooLargeException(MAX_PACKAGE_BYTES.toInt())
         }
     }
 
