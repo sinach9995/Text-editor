@@ -8,7 +8,9 @@ Hermes Text Editor is made for distraction-free writing: open a file, write comf
 
 - Create plain-text (`.txt`) and Markdown (`.md`) documents
 - Open `.txt`, `.md`, and `.markdown` files with Android's system file picker
-- Read `.docx`, `.xlsx`, and `.pdf` files as text, and open pictures (`.jpg`, `.png`, `.webp`, `.gif`, `.bmp`, `.heic`) in a read-only preview, without changing the original file
+- Open `.pdf` and pictures (`.jpg`, `.png`, `.webp`, `.gif`, `.bmp`, `.heic`) in a read-only preview that draws the file itself: a PDF shows its real pages, a picture is shown as a picture, and the original file is never changed
+- Open `.docx` and `.xlsx` in a read-only preview that keeps the formatting: headings, bold and italic runs, alignment, bullets and tables for Word, a cell grid with sheet tabs and column widths for Excel
+- Recognize a document that arrives without a file extension (Telegram sends one as `application/octet-stream`) from its first bytes, instead of reading a PDF as text
 - Open supported files directly from your Android file manager or other apps (such as Telegram); when an external app grants only temporary access, Hermes keeps an app-private copy while the file stays open or on Recent
 - Save the current document normally, with clear save and error feedback
 - Press and hold the floppy icon (bottom-right corner) to use:
@@ -126,8 +128,8 @@ Up to ten documents can stay open, and the app refuses new tabs once the combine
 
 ## Current version
 
-- **Version:** 1.9.1
-- **Version code:** 20
+- **Version:** 1.9.2
+- **Version code:** 21
 - **Package:** `com.asoraksh.hermeseditor`
 
 ## Independent project notice

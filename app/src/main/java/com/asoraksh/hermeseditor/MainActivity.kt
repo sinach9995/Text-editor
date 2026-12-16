@@ -269,9 +269,16 @@ class MainActivity : ComponentActivity() {
         // A Word/Excel/PDF/picture tab draws the file itself. Only plain text
         // ever becomes an editable buffer, so a document is never "opened as
         // text" here.
-        val view = DocumentText.view(sourceName, mime)
-        val cacheName = if (view != null) DocumentText.cacheName(sourceName, mime) else sourceName
-        val cacheLimit = DocumentText.maxSourceBytes(sourceName, mime)
+        val named = DocumentText.format(sourceName, mime)
+        // A name and a MIME type that name nothing (Telegram hands over "خبر
+        // فوری" as application/octet-stream) can only be settled by the bytes,
+        // so such a file is copied under the PDF ceiling and sniffed after the
+        // copy instead of being read as text.
+        val unlabeled = named == DocumentText.Format.TEXT
+        var view = DocumentText.view(named)
+        val cacheName = DocumentText.cacheName(sourceName, mime)
+        val cacheLimit =
+            if (unlabeled) DocumentText.MAX_PDF_SOURCE_BYTES else DocumentText.maxSourceBytes(named)
         // A preview draws from the file and a SAF grant can be revoked, so the
         // bytes are always kept in app-private storage.
         val cachedFile = ImportedFiles.targetFile(importsDir, key, cacheName)
@@ -291,22 +298,24 @@ class MainActivity : ComponentActivity() {
             var loadedText = ""
             val result = withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
                 runCatching {
-                    if (view != null) {
-                        // A preview reads the file itself, so the bytes are
-                        // copied as they are; nothing is decoded here.
-                        val input = openInputStreamFor(source)
-                            ?: throw java.io.IOException("Could not open input stream")
-                        ImportedFiles.copyAtomic(cachedFile, input, cacheLimit)
-                        createdCache = true
-                        cachedUri
-                    } else {
+                    // The bytes reach app-private storage first: a SAF grant can
+                    // be revoked, and an unlabeled file can only be recognized
+                    // once it exists as a file.
+                    val input = openInputStreamFor(source)
+                        ?: throw java.io.IOException("Could not open input stream")
+                    ImportedFiles.copyAtomic(cachedFile, input, cacheLimit)
+                    createdCache = true
+                    val format =
+                        if (unlabeled) DocumentText.formatOf(cachedFile, sourceName, mime) else named
+                    val limit = DocumentText.maxSourceBytes(format)
+                    if (cachedFile.length() > limit) throw DocumentText.SourceTooLargeException(limit)
+                    view = DocumentText.view(format)
+                    if (view == null) {
                         // Plain text is the only format that becomes a buffer,
-                        // and it is read on IO, not on the frame thread.
-                        loadedText = readDocumentText(source, sourceName)
-                        ImportedFiles.writeAtomic(cachedFile, loadedText)
-                        createdCache = true
-                        cachedUri
+                        // and it is decoded on IO, not on the frame thread.
+                        loadedText = BoundedReader.readText(cachedFile.inputStream())
                     }
+                    cachedUri
                 }
             }
             val target = result.getOrNull()
@@ -333,18 +342,6 @@ class MainActivity : ComponentActivity() {
                 rememberRecent(target, title)
             }
         }
-    }
-
-    /**
-     * Reads a plain text file. Word, Excel, PDF and pictures never come through
-     * here: they open in a preview tab that draws the document, and converting
-     * them to text is exactly what this app must not do.
-     */
-    private fun readDocumentText(uri: Uri, name: String): String {
-        val mime = runCatching { contentResolver.getType(uri) }.getOrNull()
-        if (DocumentText.view(name, mime) != null) throw DocumentText.UnsupportedException()
-        return openInputStreamFor(uri)?.let { BoundedReader.readText(it) }
-            ?: throw java.io.IOException("Could not open input stream")
     }
 
     /** A tap on the Recent tab: switch to the tab that holds the file, or reopen it. */
@@ -494,7 +491,27 @@ class MainActivity : ComponentActivity() {
             // but a nameless URI must not overwrite the title the tab already
             // carries — a rich document would then be read as plain text.
             val resolved = displayNameOrNull(uri)?.takeIf { it.isNotBlank() } ?: name
-            readDocumentText(uri, resolved)
+            val mime = runCatching { contentResolver.getType(uri) }.getOrNull()
+            restoreText(uri, resolved, mime)
+        }
+    }
+
+    /**
+     * Text of a tab that is being restored. A document tab draws its own file
+     * and has no text, and a file whose name and MIME say nothing is sniffed
+     * before it is decoded, so a nameless PDF never comes back as garbage.
+     */
+    private fun restoreText(uri: Uri, name: String, mime: String?): String {
+        if (DocumentText.isRichDocument(name, mime)) return ""
+        val stream = openInputStreamFor(uri) ?: throw java.io.IOException("Could not open input stream")
+        return stream.use {
+            val buffered = java.io.BufferedInputStream(it, 4096)
+            buffered.mark(16)
+            val head = ByteArray(16)
+            val read = buffered.read(head)
+            buffered.reset()
+            if (DocumentText.sniff(head, maxOf(read, 0)) != DocumentText.Format.TEXT) ""
+            else BoundedReader.readText(buffered)
         }
     }
 

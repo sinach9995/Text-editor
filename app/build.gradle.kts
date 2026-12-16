@@ -12,8 +12,8 @@ android {
         applicationId = "com.asoraksh.hermeseditor"
         minSdk = 23
         targetSdk = 35
-        versionCode = 20
-        versionName = "1.9.1"
+        versionCode = 21
+        versionName = "1.9.2"
     }
 
     signingConfigs {

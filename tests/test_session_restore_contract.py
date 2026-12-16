@@ -54,7 +54,7 @@ open_in = body(MAIN, "private fun openIncoming(")
 # 1.7: the picker and the share intent both hand the uri to openUri, so the
 # bounded-read contract is asserted on the one function they share.
 open_uri = body(MAIN, "private fun openUri(")
-read_doc = body(MAIN, "private fun readDocumentText(")
+read_doc = body(MAIN, "private fun restoreText(")
 restore_last = body(MAIN, "private fun restoreLastSession(")
 
 # --- The manifest replaces single-document identity ----------------------
@@ -90,9 +90,9 @@ check("an unreadable uri degrades to untitled instead of crashing", "tab.title =
 # --- Every open path is bounded ------------------------------------------
 check("BoundedReader has a 5 MB ceiling", "MAX_BYTES: Int = 5 * 1024 * 1024" in BOUNDED)
 check("BoundedReader throws instead of truncating", "TooLargeException" in BOUNDED)
-check("the Open dialog is bounded", "openUri(it)" in open_doc and "BoundedReader.readText" in read_doc)
-check("the share intent path is bounded", "private fun openIncoming(uri: Uri) = openUri(uri)" in MAIN and "readDocumentText(" in open_uri)
-check("the cold-start read lambda is bounded", "readDocumentText(" in restore_last and "BoundedReader.readText" in read_doc)
+check("the Open dialog is bounded", "openUri(it)" in open_doc and "BoundedReader.readText" in open_uri)
+check("the share intent path is bounded", "private fun openIncoming(uri: Uri) = openUri(uri)" in MAIN and "BoundedReader.readText" in open_uri)
+check("the cold-start read lambda is bounded", "restoreText(" in restore_last and "BoundedReader.readText" in read_doc)
 check("a too-large file reports instead of silently failing",
       open_uri.count("TooLargeException") >= 1)
 check("no unbounded readText() call is left in the Activity",
@@ -234,26 +234,26 @@ check("MainActivity uses singleTask launchMode for external intents",
       'android:launchMode="singleTask"' in MANIFEST_XML)
 check("non-persistable URIs copy into app-private ImportedFiles cache",
       "ImportedFiles.targetFile(" in open_uri
-      and "ImportedFiles.writeAtomic(" in open_uri
+      and "ImportedFiles.copyAtomic(" in open_uri
       and "openInputStreamFor(" in open_uri
-      and "readDocumentText(" in restore_last)
+      and "restoreText(" in restore_last)
 check("local import file access enforces canonical path ownership boundary",
       "ImportedFiles.ownedFile(" in MAIN
       and "ImportedFiles.delete(" in body(MAIN, "private fun releasePermission(")
       and (ROOT / "app/src/test/java/com/asoraksh/hermeseditor/ImportedFilesTest.kt").exists())
 
 # --- Word / Excel / PDF / pictures open as documents, never as text -------
-rich = body(MAIN, "private fun readDocumentText(")
 DOCVIEWS = (SRC / "DocumentViews.kt").read_text(encoding='utf-8')
+DOCTEXT = (SRC / "DocumentText.kt").read_text(encoding='utf-8')
 PDFPAGES = (SRC / "PdfPages.kt").read_text(encoding='utf-8')
 PREVIEW = (SRC / "DocumentPreview.kt").read_text(encoding='utf-8')
 check("documents are cached as their original bytes, not extracted text",
       "ImportedFiles.copyAtomic(cachedFile" in open_uri
       and "DocumentText.view(" in open_uri
       and "DocumentText.extract(" not in MAIN)
-check("the text reader refuses a document it must not convert to text",
-      "DocumentText.view(name, mime) != null" in rich
-      and "UnsupportedException" in rich)
+check("a document is never decoded into an editable buffer",
+      "if (view == null)" in open_uri
+      and "BoundedReader.readText(cachedFile.inputStream())" in open_uri)
 check("Word/Excel/PDF/picture tabs open read-only",
       "readOnly = view != null" in open_uri and "var readOnly" in body(VM, "class TabState"))
 check("Save on a read-only document opens Save As",
@@ -271,6 +271,13 @@ check("the manifest accepts Word, Excel and PDF from other apps",
 check("PDFBox is initialised before the first page is drawn",
       "ensurePdfInitialized()" in MAIN and "PdfPages.initialize(this)" in MAIN
       and "PDFRenderer" in PDFPAGES)
+check("a file with no extension is identified by its bytes",
+      "fun sniff(file: File): Format" in DOCTEXT
+      and "fun formatOf(file: File, name: String?, mime: String?): Format" in DOCTEXT
+      and 'ascii(0, 5) == "%PDF-"' in DOCTEXT
+      and 'zip.getEntry("word/document.xml")' in DOCTEXT
+      and "DocumentText.formatOf(cachedFile" in MAIN)
+
 check("a PDF is drawn page by page instead of turned into text",
       "fun render(index: Int, widthPx: Int, isActive: () -> Boolean = { true }): Bitmap?" in PDFPAGES
       and "MemoryUsageSetting.setupTempFileOnly()" in PDFPAGES
@@ -288,7 +295,7 @@ check("the preview draws the document itself",
 check("the document tab is not wrapped in the editor scroll container",
       "if (documentView == null) Modifier.verticalScroll(editorScroll)" in MAIN)
 check("pictures open in a read-only preview tab",
-      "val view = DocumentText.view(sourceName, mime)" in open_uri
+      "var view = DocumentText.view(named)" in open_uri
       and "IMAGE" in (SRC / "DocumentText.kt").read_text(encoding='utf-8')
       and 'put("view", tab.view?.name ?: JSONObject.NULL)' in
       (SRC / "TabManifest.kt").read_text(encoding='utf-8'))

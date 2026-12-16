@@ -107,7 +107,7 @@ class PdfPages(private val file: File) : AutoCloseable {
         } catch (_: InvalidPasswordException) {
             throw DocumentText.EncryptedException()
         } catch (_: OutOfMemoryError) {
-            throw DocumentText.SourceTooLargeException(DocumentText.maxSourceBytes(file.name, null))
+            throw DocumentText.SourceTooLargeException(DocumentText.MAX_PDF_SOURCE_BYTES)
         } catch (_: Exception) {
             throw DocumentText.UnsupportedException()
         }

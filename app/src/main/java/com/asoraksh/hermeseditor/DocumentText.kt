@@ -134,8 +134,68 @@ object DocumentText {
         }
     }
 
+    /**
+     * What the file really is. A name or a MIME type that names a format wins,
+     * because a `.csv` is text even when its bytes say nothing; only when both
+     * are silent (no extension, `application/octet-stream`) are the bytes read.
+     * Telegram and several pickers hand over a document as "photo" or
+     * "خبر فوری" with no suffix, and reading those bytes as text is how a PDF
+     * used to arrive as garbage instead of pages.
+     */
+    fun formatOf(file: File, name: String?, mime: String?): Format {
+        val named = format(name, mime)
+        return if (named == Format.TEXT) sniff(file) else named
+    }
+
+    /** The format of the bytes themselves, or TEXT when nothing matches. */
+    fun sniff(file: File): Format {
+        val head = ByteArray(16)
+        val read = runCatching { file.inputStream().use { it.read(head) } }.getOrDefault(0)
+        val known = sniff(head, read)
+        if (known != Format.TEXT) return known
+        // A zip is a Word or an Excel package and its entry list is the only
+        // thing that says which; any other archive stays text, as it always was.
+        if (read >= 2 && nibble(head[0]) == 0x50 && nibble(head[1]) == 0x4B) {
+            return runCatching {
+                ZipFile(file).use { zip ->
+                    when {
+                        zip.getEntry("word/document.xml") != null -> Format.DOCX
+                        zip.getEntry("xl/workbook.xml") != null -> Format.XLSX
+                        else -> Format.TEXT
+                    }
+                }
+            }.getOrDefault(Format.TEXT)
+        }
+        return Format.TEXT
+    }
+
+    private fun nibble(byte: Byte): Int = byte.toInt() and 0xFF
+
+    /** The format of a file's first bytes; TEXT when nothing matches. */
+    fun sniff(head: ByteArray, read: Int = head.size): Format {
+        if (read < 4) return Format.TEXT
+        fun ascii(from: Int, count: Int) =
+            if (read >= from + count) String(head, from, count, Charsets.US_ASCII) else ""
+        return when {
+            ascii(0, 5) == "%PDF-" -> Format.PDF
+            nibble(head[0]) == 0xFF && nibble(head[1]) == 0xD8 && nibble(head[2]) == 0xFF -> Format.IMAGE
+            nibble(head[0]) == 0x89 && ascii(1, 3) == "PNG" -> Format.IMAGE
+            ascii(0, 4) == "GIF8" -> Format.IMAGE
+            ascii(0, 4) == "RIFF" && ascii(8, 4) == "WEBP" -> Format.IMAGE
+            // The four reserved bytes of a bitmap header are always zero.
+            nibble(head[0]) == 0x42 && nibble(head[1]) == 0x4D &&
+                read >= 10 && head[6].toInt() == 0 && head[7].toInt() == 0 &&
+                head[8].toInt() == 0 && head[9].toInt() == 0 -> Format.IMAGE
+            ascii(4, 4) == "ftyp" &&
+                ascii(8, 4) in setOf("heic", "heix", "hevc", "heif", "mif1", "msf1") -> Format.IMAGE
+            else -> Format.TEXT
+        }
+    }
+
     /** Preview kind for a file, or null when it belongs in the text editor. */
-    fun view(name: String?, mime: String?): View? = when (format(name, mime)) {
+    fun view(name: String?, mime: String?): View? = view(format(name, mime))
+
+    fun view(format: Format): View? = when (format) {
         Format.PDF -> View.PDF
         Format.DOCX -> View.WORD
         Format.XLSX -> View.SHEET
@@ -172,7 +232,9 @@ object DocumentText {
         return if (name.endsWith(extension, ignoreCase = true)) name else name + extension
     }
 
-    fun maxSourceBytes(name: String?, mime: String?): Int = when (format(name, mime)) {
+    fun maxSourceBytes(name: String?, mime: String?): Int = maxSourceBytes(format(name, mime))
+
+    fun maxSourceBytes(format: Format): Int = when (format) {
         Format.PDF -> MAX_PDF_SOURCE_BYTES
         Format.IMAGE -> MAX_IMAGE_SOURCE_BYTES
         else -> MAX_SOURCE_BYTES
@@ -188,10 +250,11 @@ object DocumentText {
 
     /** Parses a Word or Excel package. PDF and pictures are drawn from the file itself. */
     fun readContent(file: File, name: String?, mime: String?): Content {
-        val limit = maxSourceBytes(name, mime)
+        val format = formatOf(file, name, mime)
+        val limit = maxSourceBytes(format)
         if (file.length() > limit) throw SourceTooLargeException(limit)
         return try {
-            when (format(name, mime)) {
+            when (format) {
                 Format.DOCX -> Content.Word(readDocx(file))
                 Format.XLSX -> Content.Book(readXlsx(file))
                 else -> throw UnsupportedException()

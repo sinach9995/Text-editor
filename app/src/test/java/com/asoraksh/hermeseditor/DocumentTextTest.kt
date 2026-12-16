@@ -180,6 +180,37 @@ class DocumentTextTest {
         assertEquals(18.5f, sheet.columnWidths[0], 0.01f)
     }
 
+    @Test
+    fun anUnnamedFileIsIdentifiedByItsBytes() {
+        // Telegram hands a document over as "خبر فوری" with
+        // application/octet-stream, so the head of the file is the only hint
+        // that it is a PDF and not plain text.
+        val pdf = temp("report", "%PDF-1.5\n%µ¶\n".toByteArray(Charsets.UTF_8))
+        assertEquals(DocumentText.Format.PDF, DocumentText.sniff(pdf))
+        val unnamed = DocumentText.formatOf(pdf, "خبر فوری", "application/octet-stream")
+        assertEquals(DocumentText.Format.PDF, unnamed)
+        assertEquals(DocumentText.View.PDF, DocumentText.view(unnamed))
+
+        val png = temp("photo", byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+        assertEquals(DocumentText.Format.IMAGE, DocumentText.sniff(png))
+        val jpeg = temp("photo2", byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte()))
+        assertEquals(DocumentText.Format.IMAGE, DocumentText.sniff(jpeg))
+
+        assertEquals(DocumentText.Format.DOCX, DocumentText.sniff(zip("word/document.xml" to "<w:document/>")))
+        assertEquals(DocumentText.Format.XLSX, DocumentText.sniff(zip("xl/workbook.xml" to "<workbook/>")))
+
+        assertEquals(DocumentText.Format.TEXT, DocumentText.sniff(temp("notes", "سلام".toByteArray())))
+        // A name that names a format still wins over the bytes.
+        assertEquals(DocumentText.Format.TEXT, DocumentText.formatOf(pdf, "notes.txt", null))
+    }
+
+    private fun temp(name: String, bytes: ByteArray): File {
+        val file = File.createTempFile("hermes-doc-test-$name-", ".bin")
+        file.deleteOnExit()
+        file.writeBytes(bytes)
+        return file
+    }
+
     private fun List<DocumentText.Block>.text(): String = joinToString("\n") { block ->
         when (block) {
             is DocumentText.Block.Paragraph -> block.spans.joinToString("") { it.text }
