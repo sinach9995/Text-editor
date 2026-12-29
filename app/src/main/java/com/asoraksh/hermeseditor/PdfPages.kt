@@ -2,6 +2,7 @@ package com.asoraksh.hermeseditor
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.util.LruCache
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
@@ -12,14 +13,15 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.math.max
+import kotlin.math.sqrt
 
 /**
  * Draws real PDF pages instead of extracting their text.
  *
  * The document is opened once per tab and kept on disk
  * ([MemoryUsageSetting.setupTempFileOnly]) so a 150 MB file does not have to
- * fit in the heap. Pages are drawn on demand and dropped when the tab closes,
- * so only the page on screen is ever held.
+ * fit in the heap. Recently drawn pages sit in a bounded [LruCache] so
+ * scrolling back up is instant without risking out-of-memory errors.
  *
  * [PDFRenderer] is not thread-safe and caches a bitmap internally, so every
  * render is serialised behind one [ReentrantLock]. A waiting render gives up
@@ -37,9 +39,25 @@ class PdfPages(private val file: File) : AutoCloseable {
     private var document: PDDocument? = null
     private var renderer: PDFRenderer? = null
 
+    private val pageCache = object : LruCache<String, Bitmap>(CACHE_MAX_KB) {
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            (value.allocationByteCount / 1024).coerceAtLeast(1)
+    }
+
     @Volatile
     var pageCount: Int = 0
         private set
+
+    private fun cacheKey(index: Int, widthPx: Int): String {
+        val bucket = ((widthPx + 31) / 64).coerceAtLeast(1) * 64
+        return "$index@$bucket"
+    }
+
+    /** Returns an already-rendered page bitmap for [index] at roughly [widthPx], or null. */
+    fun cached(index: Int, widthPx: Int): Bitmap? {
+        if (closed || index < 0) return null
+        return pageCache.get(cacheKey(index, widthPx))
+    }
 
     /** Opens the document and reports the page count; 0 once the tab is closed. */
     fun prepare(): Int {
@@ -62,6 +80,8 @@ class PdfPages(private val file: File) : AutoCloseable {
      */
     fun render(index: Int, widthPx: Int, isActive: () -> Boolean = { true }): Bitmap? {
         if (closed || index < 0 || (pageCount in 1..index)) return null
+        val key = cacheKey(index, widthPx)
+        pageCache.get(key)?.let { return it }
         // A short try-lock loop keeps a cancelled page from blocking the one
         // that is actually on screen.
         while (!lock.tryLock(LOCK_WAIT_MS, TimeUnit.MILLISECONDS)) {
@@ -69,11 +89,17 @@ class PdfPages(private val file: File) : AutoCloseable {
         }
         try {
             if (closed || !isActive()) return null
+            pageCache.get(key)?.let { return it }
             val pages = openLocked() ?: return null
             if (index >= pageCount) return null
             val active = renderer ?: return null
             val page = runCatching { pages.getPage(index) }.getOrNull() ?: return null
-            return runCatching { active.renderImage(index, scaleFor(page, widthPx)) }.getOrNull()
+            val bitmap = runCatching { active.renderImage(index, scaleFor(page, widthPx)) }.getOrNull()
+                ?: return null
+            if (!closed && bitmap.allocationByteCount / 1024 <= CACHE_MAX_KB / 2) {
+                pageCache.put(key, bitmap)
+            }
+            return bitmap
         } finally {
             lock.unlock()
         }
@@ -82,16 +108,13 @@ class PdfPages(private val file: File) : AutoCloseable {
     /**
      * A 72 dpi page is the PDF's own point size, so scaling it to the view keeps
      * the text legible without allocating a huge bitmap. A rotated page swaps
-     * its axes, and the pixel ceiling stops a very tall page exhausting the heap.
+     * its axes, and the pixel-area ceiling stops a very tall or wide page from
+     * exhausting the heap.
      */
     private fun scaleFor(page: PDPage, widthPx: Int): Float {
         val box = page.cropBox
         val rotated = page.rotation == 90 || page.rotation == 270
-        val widthPoints = ((if (rotated) box.height else box.width)).takeIf { it > 0f } ?: 612f
-        val heightPoints = ((if (rotated) box.width else box.height)).takeIf { it > 0f } ?: 792f
-        val byWidth = widthPx.toFloat() / widthPoints
-        val byHeight = MAX_PAGE_PIXELS.toFloat() / max(1f, heightPoints)
-        return minOf(byWidth, byHeight).coerceIn(0.25f, 3.0f)
+        return pageScale(box.width, box.height, rotated, widthPx)
     }
 
     /** Caller must hold [lock]. Throws [DocumentText.DocumentReadException] when the file is unusable. */
@@ -132,6 +155,7 @@ class PdfPages(private val file: File) : AutoCloseable {
     /** Never blocks the caller: the document is released on a worker thread. */
     override fun close() {
         closed = true
+        pageCache.evictAll()
         // document.close() deletes PDFBox scratch files, which can take a while
         // on a large file; closing on the frame thread would freeze the UI.
         Thread({
@@ -141,6 +165,7 @@ class PdfPages(private val file: File) : AutoCloseable {
                 document = null
                 renderer = null
                 pageCount = 0
+                pageCache.evictAll()
                 runCatching { pages?.close() }
             } finally {
                 lock.unlock()
@@ -152,10 +177,31 @@ class PdfPages(private val file: File) : AutoCloseable {
         /** A thousand pages is far past what anyone scrolls; it bounds the parse. */
         const val MAX_PAGES: Int = 1000
 
-        /** ~2.6 MP per page: about 10 MB as ARGB_8888, the most a low-RAM phone can hold several of. */
-        const val MAX_PAGE_PIXELS: Int = 2_600_000
+        /** ~3.6 MP per page: about 14 MB as ARGB_8888, sharp when zoomed without blowing heap. */
+        const val MAX_PAGE_PIXELS: Int = 3_600_000
+
+        /** Bounded LRU cache across recently viewed pages (~24 MB max). */
+        private const val CACHE_MAX_KB: Int = 24 * 1024
 
         private const val LOCK_WAIT_MS = 60L
+
+        /**
+         * Pure scale helper covered by JVM unit tests: fits [targetWidthPx]
+         * while guaranteeing `(w * scale) * (h * scale) <= maxPixels`.
+         */
+        internal fun pageScale(
+            rawWidthPt: Float,
+            rawHeightPt: Float,
+            rotated: Boolean,
+            targetWidthPx: Int,
+            maxPixels: Int = MAX_PAGE_PIXELS,
+        ): Float {
+            val w = (if (rotated) rawHeightPt else rawWidthPt).takeIf { it > 0f } ?: 612f
+            val h = (if (rotated) rawWidthPt else rawHeightPt).takeIf { it > 0f } ?: 792f
+            val byWidth = targetWidthPx.toFloat() / w
+            val byArea = sqrt(maxPixels.toFloat() / max(1f, w * h))
+            return minOf(byWidth, byArea).coerceIn(0.25f, 4.0f)
+        }
 
         @Volatile
         private var appContext: Context? = null

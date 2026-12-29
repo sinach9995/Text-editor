@@ -132,7 +132,7 @@ class MainActivity : ComponentActivity() {
             cacheDir.listFiles()?.forEach { file ->
                 val stale = file.name.startsWith("hermes-doc-") ||
                     (file.name.startsWith("PDFBox") && file.name.endsWith(".tmp"))
-                if (stale && System.currentTimeMillis() - file.lastModified() > 60_000L) file.delete()
+                if (stale && System.currentTimeMillis() - file.lastModified() > 24L * 60L * 60_000L) file.delete()
             }
         }
     }
@@ -196,15 +196,18 @@ class MainActivity : ComponentActivity() {
         return readGranted
     }
 
+    private fun sameDoc(a: Uri?, b: Uri?): Boolean =
+        a != null && b != null && (a == b || documentKey(a) == documentKey(b))
+
     /** Grants and local import copies are released once no open tab or Recent row needs them. */
     private fun releasePermission(uri: Uri) {
         ownedImportFile(uri)?.let { owned ->
-            if (vm.tabs.none { it.uri == uri } && recentFiles.none { it.uri == uri.toString() }) {
+            if (vm.tabs.none { sameDoc(it.uri, uri) } && recentFiles.none { sameDoc(runCatching { Uri.parse(it.uri) }.getOrNull(), uri) }) {
                 ImportedFiles.delete(owned)
             }
             return
         }
-        if (recentFiles.any { it.uri == uri.toString() }) return
+        if (recentFiles.any { sameDoc(runCatching { Uri.parse(it.uri) }.getOrNull(), uri) }) return
         runCatching { contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         runCatching { contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
     }
@@ -242,10 +245,11 @@ class MainActivity : ComponentActivity() {
 
     /** Long-press on a row: forget it, and hand its grant back if no tab holds it. */
     private fun forgetRecent(file: RecentFile) {
+        val parsed = runCatching { Uri.parse(file.uri) }.getOrNull()
         RecentFiles.forget(this, file.uri)
         recentFiles = RecentFiles.load(this)
-        if (vm.tabs.none { it.uri?.toString() == file.uri }) {
-            runCatching { releasePermission(Uri.parse(file.uri)) }
+        if (parsed != null && vm.tabs.none { sameDoc(it.uri, parsed) }) {
+            runCatching { releasePermission(parsed) }
         }
     }
 
@@ -263,7 +267,8 @@ class MainActivity : ComponentActivity() {
     private fun openUri(source: Uri, fromRecent: Boolean = false) {
         val key = documentKey(source)
         if (!inFlightOpens.add(key)) return
-        takePersistablePermissions(source)
+        val alreadyOwned = ownedImportFile(source)
+        val persisted = takePersistablePermissions(source)
         val sourceName = displayName(source)
         val mime = runCatching { contentResolver.getType(source) }.getOrNull()
         // A Word/Excel/PDF/picture tab draws the file itself. Only plain text
@@ -272,8 +277,9 @@ class MainActivity : ComponentActivity() {
         val view = DocumentText.view(sourceName, mime)
         val cacheName = if (view != null) DocumentText.cacheName(sourceName, mime) else sourceName
         val cacheLimit = DocumentText.maxSourceBytes(sourceName, mime)
-        // A preview draws from the file and a SAF grant can be revoked, so the
-        // bytes are always kept in app-private storage.
+        // A preview needs random access to a file, and temporary shares lose
+        // access after exit, so those bytes are kept in app-private storage.
+        // Already-owned imports and persistable text URIs keep their own URI.
         val cachedFile = ImportedFiles.targetFile(importsDir, key, cacheName)
         val cachedUri = Uri.fromFile(cachedFile)
         // An already-open file is jumped to, never opened twice: two tabs on one
@@ -292,20 +298,31 @@ class MainActivity : ComponentActivity() {
             val result = withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
                 runCatching {
                     if (view != null) {
-                        // A preview reads the file itself, so the bytes are
-                        // copied as they are; nothing is decoded here.
-                        val input = openInputStreamFor(source)
-                            ?: throw java.io.IOException("Could not open input stream")
-                        ImportedFiles.copyAtomic(cachedFile, input, cacheLimit)
-                        createdCache = true
-                        cachedUri
+                        if (alreadyOwned != null && alreadyOwned.isFile) {
+                            if (alreadyOwned.length() > cacheLimit) {
+                                throw BoundedReader.TooLargeException(cacheLimit)
+                            }
+                            source
+                        } else {
+                            // A preview reads the file itself, so the bytes are
+                            // copied as they are; nothing is decoded here.
+                            val input = openInputStreamFor(source)
+                                ?: throw java.io.IOException("Could not open input stream")
+                            ImportedFiles.copyAtomic(cachedFile, input, cacheLimit)
+                            createdCache = true
+                            cachedUri
+                        }
                     } else {
                         // Plain text is the only format that becomes a buffer,
                         // and it is read on IO, not on the frame thread.
                         loadedText = readDocumentText(source, sourceName)
-                        ImportedFiles.writeAtomic(cachedFile, loadedText)
-                        createdCache = true
-                        cachedUri
+                        if (alreadyOwned != null || persisted) {
+                            source
+                        } else {
+                            ImportedFiles.writeAtomic(cachedFile, loadedText)
+                            createdCache = true
+                            cachedUri
+                        }
                     }
                 }
             }
@@ -313,8 +330,10 @@ class MainActivity : ComponentActivity() {
             inFlightOpens.remove(key)
             if (target == null) {
                 if (createdCache) ImportedFiles.delete(cachedFile)
-                when (val failure = result.exceptionOrNull()) {
-                    is BoundedReader.TooLargeException -> notifyMessage(getString(R.string.err_file_too_large))
+                when (result.exceptionOrNull()) {
+                    is BoundedReader.TooLargeException -> notifyMessage(
+                        getString(if (view != null) R.string.err_doc_too_large else R.string.err_file_too_large)
+                    )
                     else -> {
                         notifyMessage(getString(R.string.err_open))
                         // A row that cannot be read any more fails on every tap;
@@ -324,10 +343,10 @@ class MainActivity : ComponentActivity() {
                 }
                 return@launch
             }
-            val title = displayName(target)
+            val title = if (target == source) sourceName else displayName(target)
             val text = if (view != null) "" else loadedText
             if (vm.openInNewTab(target, title, text, readOnly = view != null, view = view) == null) {
-                releasePermission(target)
+                if (alreadyOwned == null) releasePermission(target)
                 notifyMessage(getString(if (vm.tabs.size >= TabBudget.MAX_TABS) R.string.tab_limit_reached else R.string.tab_memory_reached))
             } else {
                 rememberRecent(target, title)
@@ -445,7 +464,6 @@ class MainActivity : ComponentActivity() {
         // can release it, only the tab model knows when the last reference goes.
         vm.onReleaseUriPermission = ::releasePermission
         pendingSaveTabId = savedInstanceState?.getString("pending_save_tab_id")
-        sweepScratchFiles()
         // A restored tab can hold a PDF, so the renderer is ready before the
         // first preview is composed rather than on the first open.
         ensurePdfInitialized()
@@ -462,6 +480,7 @@ class MainActivity : ComponentActivity() {
         // session looked gone. It now lands beside them, in its own tab.
         // Idempotent: a rotation reuses this ViewModel and returns at once.
         restoreLastSession(legacy, store)
+        if (fresh && vm.tabs.none { it.view == DocumentText.View.PDF }) sweepScratchFiles()
         if (incoming != null) handleIncomingIntent(incoming)
         setContent { HermesEditor() }
     }
@@ -822,6 +841,11 @@ class MainActivity : ComponentActivity() {
         fun applyFontSize(size: Float) {
             val next = size.coerceIn(13f, 30f)
             if (next == fontSize) return
+            if (documentView == DocumentText.View.WORD) {
+                fontSize = next
+                prefs.edit().putFloat("document_font_size", next).apply()
+                return
+            }
             val anchor = if (mdPreview) captureAnchor(Offset(0f, previewTop)) else topVisibleAnchor()
             val expected = if (mdPreview) null else next.sp
             fontSize = next
@@ -834,24 +858,28 @@ class MainActivity : ComponentActivity() {
             cursorVisibilityRequest = false
             pinchVisualScale = 1f
             pinchCentroid = centroid
-            // Cancel an existing fling/Find/BIV animation before capturing geometry.
-            val scroll = if (mdPreview) previewScroll else editorScroll
-            pinchScrollOwner = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                scroll.scroll(MutatePriority.PreventUserInput) { awaitCancellation() }
-            }
-            lastPinchLayout = textLayout
-            pinchAnchor = captureAnchor(centroid)
-            if (mdPreview) {
-                previewTextAnchors.capture(centroid)
+            if (documentView == DocumentText.View.WORD) {
+                pinching = true
             } else {
-                textLayout?.let { layout ->
-                    val fixed = pinchAnchor!!
-                    val rect = layout.getCursorRect(fixed.offset)
-                    pinchLineFraction = ((centroid.y - fixed.screenY) / rect.height.coerceAtLeast(1f)).coerceIn(0f, 1f)
-                    pinchAnchor = fixed.copy(screenY = fixed.screenY + pinchLineFraction * rect.height)
+                // Cancel an existing fling/Find/BIV animation before capturing geometry.
+                val scroll = if (mdPreview) previewScroll else editorScroll
+                pinchScrollOwner = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    scroll.scroll(MutatePriority.PreventUserInput) { awaitCancellation() }
                 }
+                lastPinchLayout = textLayout
+                pinchAnchor = captureAnchor(centroid)
+                if (mdPreview) {
+                    previewTextAnchors.capture(centroid)
+                } else {
+                    textLayout?.let { layout ->
+                        val fixed = pinchAnchor!!
+                        val rect = layout.getCursorRect(fixed.offset)
+                        pinchLineFraction = ((centroid.y - fixed.screenY) / rect.height.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                        pinchAnchor = fixed.copy(screenY = fixed.screenY + pinchLineFraction * rect.height)
+                    }
+                }
+                pinching = true
             }
-            pinching = true
         }
         val zoomDocument: (Float, Offset) -> Unit = { factor, centroid ->
             // Visual-only scaling during the gesture keeps the character below
@@ -926,9 +954,12 @@ class MainActivity : ComponentActivity() {
         var pendingScrollY by remember { mutableStateOf<Int?>(null) }
         // onPause runs outside the composition, so the live offsets are handed
         // to the Activity through this hook; it is a plain write, no state.
+        // Preview tabs report their own page/row index as the user scrolls.
         SideEffect {
             saveScrollPosition = {
-                vm.setScrollY(if (mdPreview) previewScroll.value else editorScroll.value)
+                if (documentView == null) {
+                    vm.setScrollY(if (mdPreview) previewScroll.value else editorScroll.value)
+                }
             }
         }
         fun onNewDocumentSession(newTitle: String) {
@@ -1068,6 +1099,13 @@ class MainActivity : ComponentActivity() {
                 keyboardController?.hide()
             }
         }
+        LaunchedEffect(documentView) {
+            if (documentView != null) {
+                finding = false
+                focusManager.clearFocus()
+                keyboardController?.hide()
+            }
+        }
         fun launchSaf(errorRes: Int, action: () -> Unit) {
             keyboardController?.hide()
             focusManager.clearFocus(force = true)
@@ -1110,6 +1148,7 @@ class MainActivity : ComponentActivity() {
                         onCloseTab = ::requestCloseTab,
                         onHome = { finding = false; vm.goHome(); focusManager.clearFocus() },
                         versionName = versionName,
+                        documentView = documentView,
                     )
                 },
                 contentWindowInsets = WindowInsets.safeDrawing
@@ -1156,11 +1195,30 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     ) {
-                    Box(Modifier.fillMaxSize().clipToBounds()
-                        // A preview brings its own scrolling (and draws PDF pages
-                        // lazily), so it must not sit inside the editor's single
-                        // vertical scroll container.
-                        .then(if (documentView == null) Modifier.documentPinchZoom(zoomDocument, startPinch, endPinch) else Modifier)
+                    Box(
+                        Modifier.fillMaxSize().clipToBounds()
+                            // Previews bring their own scrolling; Word shares the
+                            // document pinch gesture while PDF and pictures handle
+                            // zoom and pan inside DocumentPreview.
+                            .then(
+                                if (documentView == null || documentView == DocumentText.View.WORD)
+                                    Modifier.documentPinchZoom(zoomDocument, startPinch, endPinch)
+                                else Modifier
+                            )
+                    ) {
+                    val previewUri = documentUri
+                    if (documentView != null && previewUri != null) {
+                        DocumentPreview(documentView, previewUri, Modifier.fillMaxSize(),
+                            fontSize = fontSize,
+                            docRtl = docRtl,
+                            pinchScale = pinchVisualScale,
+                            pinchCentroid = pinchCentroid,
+                            initialScroll = vm.scrollYFor(vm.activeTabId),
+                            onScrollChanged = { vm.setScrollY(it) },
+                            onLinkClick = ::openLink,
+                        )
+                    } else {
+                    Box(Modifier.fillMaxSize()
                         .pointerInput(Unit) {
                             detectTapGestures {
                                 editorFocus.requestFocus()
@@ -1170,11 +1228,7 @@ class MainActivity : ComponentActivity() {
                         .then(if (documentView == null) Modifier.verticalScroll(editorScroll).padding(horizontal = 20.dp) else Modifier)
                         // Room for the corner buttons: 5 stacked dots when closed,
                         // 1 compact horizontal row when the keyboard is open.
-                        .padding(top = topPad, bottom = if (documentView != null) 96.dp else if (imeBottom == 0) 280.dp else 70.dp)) {
-                    val previewUri = documentUri
-                    if (documentView != null && previewUri != null) {
-                        DocumentPreview(documentView, previewUri, Modifier.fillMaxSize())
-                    } else {
+                        .padding(top = topPad, bottom = if (imeBottom == 0) 280.dp else 70.dp)) {
                     BasicTextField(
                         value = editor,
                         enabled = !vm.home,
@@ -1240,9 +1294,10 @@ class MainActivity : ComponentActivity() {
                     }
                     }
                     }
+                    }
                 }
                 val activeScroll = if (isMarkdownName(title) && mdPreview) previewScroll else editorScroll
-                if (!vm.home && vm.tabs.isNotEmpty() && viewportHeight > 0 && activeScroll.maxValue > 0) {
+                if (!vm.home && documentView == null && vm.tabs.isNotEmpty() && viewportHeight > 0 && activeScroll.maxValue > 0) {
                     DocumentScrollbar(
                         scrollState = activeScroll,
                         viewportHeightPx = viewportHeight,
@@ -1261,6 +1316,7 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier.align(Alignment.BottomEnd).padding(end = 10.dp, bottom = 10.dp),
                         inRow = imeBottom > 0,
                         showDocuments = imeBottom == 0,
+                        readOnlyView = documentView != null,
                         canUndo = historyTick >= 0 && history.canUndo,
                         canRedo = historyTick >= 0 && history.canRedo,
                         onSave = {

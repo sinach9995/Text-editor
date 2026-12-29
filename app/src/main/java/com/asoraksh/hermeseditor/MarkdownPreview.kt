@@ -193,12 +193,19 @@ fun markdownToPlainText(src: String): String {
                     sb.append("  ".repeat(generateSequence(cur.parent) { it.parent }.count { it is ListItem }))
                     sb.append(itemPrefix(cur, ++ordinal))
                     var part: Node? = cur.firstChild
+                    var wrotePart = false
                     while (part != null) {
-                        // A nested list starts on its own line instead of running into the parent text.
+                        // A nested list or subsequent paragraph starts on its own line.
                         if (part is BulletList || part is OrderedList) {
                             if (!sb.endsWith("\n")) sb.append('\n')
                             blocks(part)
-                        } else inline(part)
+                        } else if (part is Paragraph && wrotePart) {
+                            if (!sb.endsWith("\n")) sb.append("\n\n")
+                            inline(part)
+                        } else {
+                            inline(part)
+                            if (part !is TaskListItemMarker) wrotePart = true
+                        }
                         part = part.next
                     }
                     if (!sb.endsWith("\n")) sb.append('\n')
@@ -207,6 +214,7 @@ fun markdownToPlainText(src: String): String {
                     blocks(cur)
                     if (cur.parent !is ListItem) sb.append('\n')
                 }
+                is ThematicBreak -> sb.append("---\n\n")
                 is FencedCodeBlock -> sb.append((cur.literal ?: "").trim()).append("\n\n")
                 is IndentedCodeBlock -> sb.append((cur.literal ?: "").trim()).append("\n\n")
                 is TableBlock -> { blocks(cur); sb.append('\n') }

@@ -235,11 +235,6 @@ class EditorViewModel : ViewModel() {
         store = sessionStore
     }
 
-    /** Injected by the Activity; this class reads through it on IO so it stays Context-free. */
-    fun attachReader(read: (Uri, String) -> String?) {
-        reader = read
-    }
-
     /**
      * Kept for the v1.5 call site: the Activity hands over the recovery file.
      * Per-tab drafts live beside it, so only the parent directory matters for
@@ -474,7 +469,10 @@ class EditorViewModel : ViewModel() {
             // the one thing a document tab must never do. The title carries the
             // suffix, so the preview kind is recoverable from it.
             tab.view = record.view ?: DocumentText.view(record.title, null)
-            if (tab.view != null) tab.hydrated = true
+            if (tab.view != null) {
+                tab.hydrated = true
+                tab.readOnly = true
+            }
             _tabs.add(tab)
         }
         if (_tabs.isEmpty()) {
@@ -550,8 +548,6 @@ class EditorViewModel : ViewModel() {
     }
 
     // --- document operations (active tab) ---------------------------------
-
-    fun snapshot(): EditorSnapshot = snapshotOf(activeTab)
 
     private fun snapshotOf(tab: TabState): EditorSnapshot =
         EditorSnapshot(tab.editor.text, tab.editor.selection.start, tab.editor.selection.end)
@@ -737,8 +733,6 @@ class EditorViewModel : ViewModel() {
         return true
     }
 
-    fun breakCoalescing() = activeTab.history.breakCoalescing()
-
     // --- Crash recovery ---------------------------------------------------
     // The draft file is recovery-only. Every save reads editor.text directly.
 
@@ -789,7 +783,7 @@ class EditorViewModel : ViewModel() {
         if (!tab.isDirty) return
         val epoch = tab.draftEpoch
         val text = tab.editor.text
-        scope.launch { withContext(Dispatchers.IO) { writeDraft(tab, text, epoch) } }
+        scope.launch(kotlinx.coroutines.NonCancellable) { withContext(Dispatchers.IO) { writeDraft(tab, text, epoch) } }
     }
 
     /**

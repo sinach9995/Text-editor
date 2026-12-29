@@ -74,6 +74,9 @@ object DocumentText {
         val italic: Boolean = false,
         val underline: Boolean = false,
         val sizePt: Float = 0f,
+        val strike: Boolean = false,
+        val mono: Boolean = false,
+        val url: String? = null,
     )
 
     sealed interface Block {
@@ -82,9 +85,17 @@ object DocumentText {
             val style: ParagraphStyle = ParagraphStyle.BODY,
             val align: Align = Align.START,
             val bullet: Boolean = false,
+            val rtl: Boolean = false,
+            val listLevel: Int = 0,
+            val listMarker: String? = null,
         ) : Block
 
-        data class Table(val rows: List<List<List<Span>>>) : Block
+        data class Table(
+            val rows: List<List<List<Span>>>,
+            val headerRows: Int = 0,
+        ) : Block
+
+        data object Divider : Block
     }
 
     data class Cell(val text: String, val bold: Boolean = false, val numeric: Boolean = false)
@@ -208,21 +219,93 @@ object DocumentText {
     // --- Word (.docx/.docm) ------------------------------------------------
 
     private fun readDocx(file: File): List<Block> {
-        val handler = WordHandler()
         ZipFile(file).use { zip ->
             val budget = ByteBudget(MAX_PACKAGE_BYTES)
+            val numbering = runCatching { readWordNumbering(zip, budget) }.getOrDefault(emptyMap())
+            val links = runCatching { readWordLinks(zip, budget) }.getOrDefault(emptyMap())
+            val handler = WordHandler(numbering, links)
             zip.openBounded("word/document.xml", budget).use { input -> parseXml(input, handler) }
+            return handler.finish()
         }
-        return handler.finish()
+    }
+
+    /** Maps (numId, ilvl) -> OOXML numFmt ("decimal", "bullet", "lowerLetter", ...). */
+    private fun readWordNumbering(zip: ZipFile, budget: ByteBudget): Map<Pair<String, Int>, String> {
+        if (zip.getEntry("word/numbering.xml") == null) return emptyMap()
+        val abstractLevels = HashMap<String, HashMap<Int, String>>()
+        val numToAbstract = HashMap<String, String>()
+        zip.openBounded("word/numbering.xml", budget).use { input ->
+            parseXml(input, object : DefaultHandler() {
+                private var currentAbstractId: String? = null
+                private var currentLevel = 0
+                private var currentNumId: String? = null
+
+                override fun startElement(uri: String?, localName: String, qName: String?, attributes: Attributes?) {
+                    when (localName) {
+                        "abstractNum" -> currentAbstractId = attributes?.valueOfLocal("abstractNumId")
+                        "lvl" -> currentLevel = attributes?.valueOfLocal("ilvl")?.toIntOrNull() ?: 0
+                        "numFmt" -> {
+                            val absId = currentAbstractId ?: return
+                            val fmt = attributes?.valueOfLocal("val")?.lowercase(Locale.US) ?: return
+                            abstractLevels.getOrPut(absId) { HashMap() }[currentLevel] = fmt
+                        }
+                        "num" -> currentNumId = attributes?.valueOfLocal("numId")
+                        "abstractNumId" -> {
+                            val numId = currentNumId ?: return
+                            val absId = attributes?.valueOfLocal("val") ?: return
+                            numToAbstract[numId] = absId
+                        }
+                    }
+                }
+
+                override fun endElement(uri: String?, localName: String, qName: String?) {
+                    when (localName) {
+                        "abstractNum" -> currentAbstractId = null
+                        "num" -> currentNumId = null
+                    }
+                }
+            })
+        }
+        val out = HashMap<Pair<String, Int>, String>()
+        for ((numId, absId) in numToAbstract) {
+            val levels = abstractLevels[absId] ?: continue
+            for ((lvl, fmt) in levels) out[numId to lvl] = fmt
+        }
+        return out
+    }
+
+    /** Maps relationship id -> external http(s) URL from word/_rels/document.xml.rels. */
+    private fun readWordLinks(zip: ZipFile, budget: ByteBudget): Map<String, String> {
+        if (zip.getEntry("word/_rels/document.xml.rels") == null) return emptyMap()
+        val out = HashMap<String, String>()
+        zip.openBounded("word/_rels/document.xml.rels", budget).use { input ->
+            parseXml(input, object : DefaultHandler() {
+                override fun startElement(uri: String?, localName: String, qName: String?, attributes: Attributes?) {
+                    if (localName != "Relationship") return
+                    val id = attributes?.valueOfLocal("Id") ?: return
+                    val mode = attributes.valueOfLocal("TargetMode")
+                    if (!mode.equals("External", ignoreCase = true)) return
+                    val target = attributes.valueOfLocal("Target")?.trim() ?: return
+                    if (target.startsWith("https://", ignoreCase = true) || target.startsWith("http://", ignoreCase = true)) {
+                        out[id] = target
+                    }
+                }
+            })
+        }
+        return out
     }
 
     /**
-     * Builds paragraphs and tables. Word wraps every paragraph in `<w:p>`; the
-     * run properties inside `<w:rPr>` decide bold/italic/size, and `<w:pPr>`
-     * carries the paragraph style, alignment and bullet flag.
+     * Builds paragraphs, dividers, and tables. Word wraps every paragraph in
+     * `<w:p>`; `<w:rPr>` decides bold/italic/underline/strike/mono/size, and
+     * `<w:pPr>` carries style, alignment, RTL (`<w:bidi>`), and list info.
      */
-    private class WordHandler : DefaultHandler() {
+    private class WordHandler(
+        private val numbering: Map<Pair<String, Int>, String> = emptyMap(),
+        private val links: Map<String, String> = emptyMap(),
+    ) : DefaultHandler() {
         private val blocks = ArrayList<Block>()
+        private val listCounters = HashMap<String, Int>()
         private var chars = 0
         private var fallbackDepth = 0
 
@@ -232,14 +315,23 @@ object DocumentText {
         private var paragraphStyle = ParagraphStyle.BODY
         private var align = Align.START
         private var bullet = false
+        private var explicitRtl: Boolean? = null
+        private var hasNumPr = false
+        private var listLevel = 0
+        private var listNumId: String? = null
+        private var pendingPageBreak = false
 
-        // Current run
+        // Current run & hyperlink
         private var bold = false
         private var italic = false
         private var underline = false
+        private var strike = false
+        private var mono = false
         private var sizePt = 0f
+        private val linkStack = ArrayList<String?>()
         private var inRunProperties = 0
         private var inParagraphProperties = 0
+        private var inNumPr = 0
         private var inText = 0
         private val pending = StringBuilder()
 
@@ -247,6 +339,12 @@ object DocumentText {
         private var table: ArrayList<MutableList<MutableList<Span>>>? = null
         private var row: MutableList<MutableList<Span>>? = null
         private var cell: MutableList<Span>? = null
+        private var inRowProperties = 0
+        private var rowIsHeader = false
+        private var headerRowsCount = 0
+        private var headerLocked = false
+
+        private fun currentUrl(): String? = linkStack.lastOrNull { !it.isNullOrBlank() }
 
         override fun startElement(uri: String?, localName: String, qName: String?, attributes: Attributes?) {
             when (localName) {
@@ -254,21 +352,42 @@ object DocumentText {
                     fallbackDepth++
                     return
                 }
+                "hyperlink" -> {
+                    if (fallbackDepth > 0) return
+                    linkStack.add(attributes?.valueOfLocal("id")?.let { links[it] })
+                    return
+                }
                 "p" -> {
                     if (fallbackDepth > 0) return
-                    // Sibling paragraphs inside one cell start a new line; the
-                    // first one does not (inParagraph is already 0 here).
+                    // Sibling paragraphs inside a cell or nested paragraph (e.g.
+                    // text box) start a new line without clobbering outer props.
                     if (cell?.isNotEmpty() == true) cell?.add(Span("\n"))
+                    else if (inParagraph > 0 && spans?.isNotEmpty() == true) spans?.add(Span("\n"))
                     inParagraph++
-                    if (spans == null) spans = ArrayList()
-                    paragraphStyle = ParagraphStyle.BODY
-                    align = Align.START
-                    bullet = false
+                    if (inParagraph == 1) {
+                        if (spans == null) spans = ArrayList()
+                        paragraphStyle = ParagraphStyle.BODY
+                        align = Align.START
+                        bullet = false
+                        explicitRtl = null
+                        hasNumPr = false
+                        listLevel = 0
+                        listNumId = null
+                    }
                     return
                 }
                 "pPr" -> {
                     if (fallbackDepth > 0) return
                     inParagraphProperties++
+                    return
+                }
+                "numPr" -> {
+                    if (fallbackDepth > 0 || inParagraphProperties == 0) return
+                    inNumPr++
+                    if (inParagraph == 1) {
+                        hasNumPr = true
+                        bullet = true
+                    }
                     return
                 }
                 "rPr" -> {
@@ -281,6 +400,8 @@ object DocumentText {
                     bold = false
                     italic = false
                     underline = false
+                    strike = false
+                    mono = false
                     sizePt = 0f
                     return
                 }
@@ -291,19 +412,32 @@ object DocumentText {
                     return
                 }
                 // w:tab and w:br are siblings of w:t, never children, so they
-                // cannot ride in `pending` (the next w:t clears it). They are
-                // pushed as their own run content instead.
-                "tab" -> if (fallbackDepth == 0 && spans != null || cell != null) push(Span("\t"))
-                "br", "cr" -> if (fallbackDepth == 0 && (inParagraph > 0 || cell != null)) push(Span("\n"))
+                // cannot ride in `pending` (the next w:t clears it).
+                "tab" -> if (fallbackDepth == 0 && (spans != null || cell != null)) push(Span("\t"))
+                "br", "cr" -> if (fallbackDepth == 0) {
+                    if (attributes?.valueOfLocal("type").equals("page", ignoreCase = true) && cell == null) {
+                        pendingPageBreak = true
+                    } else if (inParagraph > 0 || cell != null) {
+                        push(Span("\n"))
+                    }
+                }
                 "tbl" -> {
                     if (fallbackDepth > 0) return
                     flushParagraph()
                     table = ArrayList()
+                    headerRowsCount = 0
+                    headerLocked = false
                     return
                 }
                 "tr" -> {
                     if (fallbackDepth > 0 || table == null) return
                     row = ArrayList()
+                    rowIsHeader = false
+                    return
+                }
+                "trPr" -> {
+                    if (fallbackDepth > 0 || row == null) return
+                    inRowProperties++
                     return
                 }
                 "tc" -> {
@@ -314,20 +448,32 @@ object DocumentText {
             }
             if (fallbackDepth > 0) return
             when {
-                localName == "pStyle" && inParagraphProperties > 0 ->
+                inRowProperties > 0 && localName == "tblHeader" ->
+                    rowIsHeader = !isFalse(attributes?.valueOfLocal("val"))
+                inParagraph == 1 && localName == "pStyle" && inParagraphProperties > 0 ->
                     paragraphStyle = styleOf(attributes?.valueOfLocal("val"))
-                localName == "jc" && inParagraphProperties > 0 ->
+                inParagraph == 1 && localName == "jc" && inParagraphProperties > 0 ->
                     align = when (attributes?.valueOfLocal("val")?.lowercase(Locale.US)) {
                         "center" -> Align.CENTER
                         "right", "end" -> Align.END
                         else -> Align.START
                     }
-                localName == "numPr" && inParagraphProperties > 0 -> bullet = true
+                inParagraph == 1 && localName == "bidi" && inParagraphProperties > 0 ->
+                    explicitRtl = !isFalse(attributes?.valueOfLocal("val"))
+                inParagraph == 1 && inNumPr > 0 && localName == "ilvl" ->
+                    listLevel = (attributes?.valueOfLocal("val")?.toIntOrNull() ?: 0).coerceIn(0, 6)
+                inParagraph == 1 && inNumPr > 0 && localName == "numId" ->
+                    listNumId = attributes?.valueOfLocal("val")?.takeIf { it.isNotBlank() && it != "0" }
                 inRunProperties > 0 && localName == "b" -> bold = !isFalse(attributes?.valueOfLocal("val"))
                 inRunProperties > 0 && localName == "i" -> italic = !isFalse(attributes?.valueOfLocal("val"))
-                // w:u carries "none" when a style turns underline back off.
+                inRunProperties > 0 && (localName == "strike" || localName == "dstrike") ->
+                    strike = !isFalse(attributes?.valueOfLocal("val"))
                 inRunProperties > 0 && localName == "u" ->
                     underline = attributes?.valueOfLocal("val")?.lowercase(Locale.US) !in setOf("none", "0", "false")
+                inRunProperties > 0 && localName == "rFonts" -> {
+                    val font = (attributes?.valueOfLocal("ascii") ?: attributes?.valueOfLocal("hAnsi") ?: "").lowercase(Locale.US)
+                    mono = "mono" in font || "courier" in font || "consolas" in font || "menlo" in font || "fira code" in font || "jetbrains" in font
+                }
                 inRunProperties > 0 && localName == "sz" ->
                     sizePt = (attributes?.valueOfLocal("val")?.toFloatOrNull() ?: 0f) / 2f
             }
@@ -346,10 +492,14 @@ object DocumentText {
                     if (fallbackDepth > 0) fallbackDepth--
                     return
                 }
+                "hyperlink" -> {
+                    if (fallbackDepth == 0 && linkStack.isNotEmpty()) linkStack.removeAt(linkStack.lastIndex)
+                    return
+                }
                 "t" -> {
                     if (inText > 0) inText--
                     if (fallbackDepth == 0 && pending.isNotEmpty()) {
-                        push(Span(pending.toString(), bold, italic, underline, sizePt))
+                        push(Span(pending.toString(), bold, italic, underline, sizePt, strike, mono, currentUrl()))
                         pending.setLength(0)
                     }
                     return
@@ -358,14 +508,30 @@ object DocumentText {
                     if (inRunProperties > 0) inRunProperties--
                     return
                 }
+                "numPr" -> {
+                    if (inNumPr > 0) inNumPr--
+                    return
+                }
                 "pPr" -> {
                     if (inParagraphProperties > 0) inParagraphProperties--
+                    return
+                }
+                "trPr" -> {
+                    if (inRowProperties > 0) inRowProperties--
                     return
                 }
                 "p" -> {
                     if (fallbackDepth > 0) return
                     if (inParagraph > 0) inParagraph--
-                    if (inParagraph == 0) flushParagraph()
+                    if (inParagraph == 0) {
+                        flushParagraph()
+                        if (pendingPageBreak) {
+                            pendingPageBreak = false
+                            if (blocks.isNotEmpty() && blocks.last() !is Block.Divider) {
+                                blocks.add(Block.Divider)
+                            }
+                        }
+                    }
                     return
                 }
                 "tc" -> {
@@ -380,7 +546,11 @@ object DocumentText {
                     if (fallbackDepth > 0) return
                     val target = row
                     row = null
-                    if (target != null) table?.add(target)
+                    if (target != null) {
+                        table?.add(target)
+                        if (rowIsHeader && !headerLocked) headerRowsCount++
+                        else headerLocked = true
+                    }
                     return
                 }
                 "tbl" -> {
@@ -388,7 +558,7 @@ object DocumentText {
                     val grid = table
                     table = null
                     if (grid != null && grid.isNotEmpty()) {
-                        blocks.add(Block.Table(grid))
+                        blocks.add(Block.Table(grid, headerRows = headerRowsCount))
                         if (blocks.size > MAX_BLOCKS) throw TextTooLargeException(MAX_TEXT_CHARS)
                     }
                     return
@@ -413,8 +583,86 @@ object DocumentText {
                 openCell.addAll(cleaned)
                 return
             }
-            blocks.add(Block.Paragraph(cleaned, paragraphStyle, align, bullet))
+            var isBullet = bullet
+            var marker: String? = null
+            if (hasNumPr) {
+                val numId = listNumId
+                val fmt = if (numId != null) numbering[numId to listLevel] else null
+                when (fmt) {
+                    "decimal", "lowerletter", "upperletter", "lowerroman", "upperroman" -> {
+                        for (lvl in (listLevel + 1)..6) listCounters.remove("$numId:$lvl")
+                        val key = "$numId:$listLevel"
+                        val n = (listCounters[key] ?: 0) + 1
+                        listCounters[key] = n
+                        isBullet = false
+                        marker = formatListMarker(fmt, n)
+                    }
+                    "none" -> {
+                        isBullet = false
+                        marker = null
+                    }
+                    else -> {
+                        isBullet = true
+                        marker = "•"
+                    }
+                }
+            }
+            val rtl = explicitRtl ?: looksRtl(cleaned)
+            blocks.add(Block.Paragraph(cleaned, paragraphStyle, align, isBullet, rtl, if (hasNumPr) listLevel else 0, marker))
             if (blocks.size > MAX_BLOCKS) throw TextTooLargeException(MAX_TEXT_CHARS)
+        }
+
+        private fun formatListMarker(fmt: String, n: Int): String = when (fmt) {
+            "decimal" -> "$n."
+            "lowerletter" -> "${toAlpha(n, upper = false)}."
+            "upperletter" -> "${toAlpha(n, upper = true)}."
+            "lowerroman" -> "${toRoman(n, upper = false)}."
+            "upperroman" -> "${toRoman(n, upper = true)}."
+            else -> "•"
+        }
+
+        private fun toAlpha(number: Int, upper: Boolean): String {
+            var n = number.coerceAtLeast(1)
+            val sb = StringBuilder()
+            while (n > 0) {
+                n--
+                val base = if (upper) 'A' else 'a'
+                sb.append((base.code + (n % 26)).toChar())
+                n /= 26
+            }
+            return sb.reverse().toString()
+        }
+
+        private fun toRoman(number: Int, upper: Boolean): String {
+            val table = listOf(
+                1000 to "m", 900 to "cm", 500 to "d", 400 to "cd",
+                100 to "c", 90 to "xc", 50 to "l", 40 to "xl",
+                10 to "x", 9 to "ix", 5 to "v", 4 to "iv", 1 to "i",
+            )
+            var rem = number.coerceIn(1, 3999)
+            val sb = StringBuilder()
+            for ((v, sym) in table) {
+                while (rem >= v) {
+                    sb.append(sym)
+                    rem -= v
+                }
+            }
+            return if (upper) sb.toString().uppercase(Locale.US) else sb.toString()
+        }
+
+        private fun looksRtl(spans: List<Span>): Boolean {
+            var arabic = 0
+            var latin = 0
+            for (span in spans) {
+                for (ch in span.text) {
+                    when {
+                        ch in '؀'..'ۿ' || ch in 'ݐ'..'ݿ' || ch in 'ࢠ'..'ࣿ' || ch in 'ﭐ'..'﷿' || ch in 'ﹰ'..'﻿' -> arabic++
+                        ch in 'A'..'Z' || ch in 'a'..'z' -> latin++
+                    }
+                    if (arabic + latin >= 200) break
+                }
+            }
+            return arabic > 0 && arabic >= latin
         }
 
         fun finish(): List<Block> {

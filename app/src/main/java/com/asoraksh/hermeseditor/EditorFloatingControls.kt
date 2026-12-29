@@ -68,6 +68,7 @@ private val HISTORY_GLYPH = 23.dp
     modifier: Modifier = Modifier,
     inRow: Boolean,
     showDocuments: Boolean,
+    readOnlyView: Boolean = false,
     canUndo: Boolean,
     canRedo: Boolean,
     onSave: () -> Unit,
@@ -84,15 +85,17 @@ private val HISTORY_GLYPH = 23.dp
     val gap = if (inRow) 11.dp else 9.dp
     // One list of buttons, laid out either as a column or as a row.
     val stack: @Composable () -> Unit = {
-        Box {
-            ActionDot(label = stringResource(R.string.ui_save), onClick = onSave, onLongClick = { saveMenu = true }) {
-                LineIcon(LineIconKind.Save, MaterialTheme.colorScheme.primary, Modifier.size(GLYPH))
-            }
-            // Save as / Export stay on a long press rather than taking two more
-            // slots: the common action is one tap on a document you already own.
-            DropdownMenu(saveMenu, onDismissRequest = { saveMenu = false }) {
-                DropdownMenuItem({ Text(stringResource(R.string.ui_save_as)) }, onClick = { saveMenu = false; onSaveAs() })
-                DropdownMenuItem({ Text(stringResource(R.string.ui_export_txt)) }, onClick = { saveMenu = false; onExport() })
+        if (!readOnlyView) {
+            Box {
+                ActionDot(label = stringResource(R.string.ui_save), onClick = onSave, onLongClick = { saveMenu = true }) {
+                    LineIcon(LineIconKind.Save, MaterialTheme.colorScheme.primary, Modifier.size(GLYPH))
+                }
+                // Save as / Export stay on a long press rather than taking two more
+                // slots: the common action is one tap on a document you already own.
+                DropdownMenu(saveMenu, onDismissRequest = { saveMenu = false }) {
+                    DropdownMenuItem({ Text(stringResource(R.string.ui_save_as)) }, onClick = { saveMenu = false; onSaveAs() })
+                    DropdownMenuItem({ Text(stringResource(R.string.ui_export_txt)) }, onClick = { saveMenu = false; onExport() })
+                }
             }
         }
         if (showDocuments) {
@@ -109,11 +112,13 @@ private val HISTORY_GLYPH = 23.dp
                 LineIcon(LineIconKind.OpenFolder, MaterialTheme.colorScheme.primary, Modifier.size(GLYPH))
             }
         }
-        ActionDot(label = stringResource(R.string.undo), enabled = canUndo, onClick = undo) {
-            Icon(remember { vector(ControlIcon.Undo) }, null, Modifier.size(HISTORY_GLYPH), tint = tintFor(canUndo))
-        }
-        ActionDot(label = stringResource(R.string.redo), enabled = canRedo, onClick = redo) {
-            Icon(remember { vector(ControlIcon.Redo) }, null, Modifier.size(HISTORY_GLYPH), tint = tintFor(canRedo))
+        if (!readOnlyView) {
+            ActionDot(label = stringResource(R.string.undo), enabled = canUndo, onClick = undo) {
+                Icon(remember { vector(ControlIcon.Undo) }, null, Modifier.size(HISTORY_GLYPH), tint = tintFor(canUndo))
+            }
+            ActionDot(label = stringResource(R.string.redo), enabled = canRedo, onClick = redo) {
+                Icon(remember { vector(ControlIcon.Redo) }, null, Modifier.size(HISTORY_GLYPH), tint = tintFor(canRedo))
+            }
         }
     }
     // Order is deliberate: Save at the top of the stack and Redo at the bottom,
