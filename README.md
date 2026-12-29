@@ -2,6 +2,8 @@
 
 A clean, private, offline-focused text and Markdown editor for Android.
 
+**Website:** [sinach9995.github.io/Text-editor](https://sinach9995.github.io/Text-editor/) · **Latest Release:** [v1.9.1](https://github.com/sinach9995/Text-editor/releases/latest) · **Windows Desktop:** [In development (`feat/windows-desktop`)](https://github.com/sinach9995/Text-editor/tree/feat/windows-desktop)
+
 Hermes Text Editor is made for distraction-free writing: open a file, write comfortably, save safely, and return to your work whenever you need it.
 
 ## Features
@@ -141,3 +143,7 @@ It was created with assistance from the Hermes Agent AI and Notion AI as develop
 This repository contains the Android source code and GitHub Actions configuration used to build debug APKs and signed release APK/AAB files.
 
 For security, signing keys, passwords, tokens, and GitHub Actions secret values are never stored in this repository.
+
+## License
+
+Released under the [MIT License](LICENSE).
