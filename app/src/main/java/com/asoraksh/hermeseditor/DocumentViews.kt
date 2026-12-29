@@ -227,7 +227,7 @@ object DocumentViews {
             }
         }
 
-        val indent = (block.level.coerceIn(0, 6) * 16).dp
+        val indent = (block.listLevel.coerceIn(0, 6) * 16).dp
         CompositionLocalProvider(LocalLayoutDirection provides if (isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr) {
             if (block.style == DocumentText.ParagraphStyle.QUOTE) {
                 Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min).padding(start = indent, top = 2.dp, bottom = 2.dp)) {
