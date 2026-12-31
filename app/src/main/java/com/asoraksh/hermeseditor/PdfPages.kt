@@ -1,14 +1,10 @@
 package com.asoraksh.hermeseditor
 
-import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
 import android.util.LruCache
-import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
-import com.tom_roush.pdfbox.io.MemoryUsageSetting
-import com.tom_roush.pdfbox.pdmodel.PDDocument
-import com.tom_roush.pdfbox.pdmodel.PDPage
-import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
-import com.tom_roush.pdfbox.rendering.PDFRenderer
 import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
@@ -16,17 +12,16 @@ import kotlin.math.max
 import kotlin.math.sqrt
 
 /**
- * Draws real PDF pages instead of extracting their text.
+ * Draws real PDF pages using Android's built-in [PdfRenderer] instead of
+ * extracting their text or bundling a third-party PDF engine.
  *
- * The document is opened once per tab and kept on disk
- * ([MemoryUsageSetting.setupTempFileOnly]) so a 150 MB file does not have to
- * fit in the heap. Recently drawn pages sit in a bounded [LruCache] so
- * scrolling back up is instant without risking out-of-memory errors.
+ * The document is opened once per tab over a read-only [ParcelFileDescriptor]
+ * so large files do not have to fit in the heap. Recently drawn pages sit in a
+ * bounded [LruCache] so scrolling back up is instant without risking OOM.
  *
- * [PDFRenderer] is not thread-safe and caches a bitmap internally, so every
- * render is serialised behind one [ReentrantLock]. A waiting render gives up
- * when its page left the viewport or the tab closed, instead of queueing a
- * multi-second draw that nobody will see.
+ * [PdfRenderer] allows only one open page at a time, so every render is
+ * serialised behind one [ReentrantLock]. A waiting render gives up when its
+ * page left the viewport or the tab closed.
  */
 class PdfPages(private val file: File) : AutoCloseable {
 
@@ -36,8 +31,8 @@ class PdfPages(private val file: File) : AutoCloseable {
     private var closed = false
 
     // Guarded by `lock`.
-    private var document: PDDocument? = null
-    private var renderer: PDFRenderer? = null
+    private var descriptor: ParcelFileDescriptor? = null
+    private var renderer: PdfRenderer? = null
 
     private val pageCache = object : LruCache<String, Bitmap>(CACHE_MAX_KB) {
         override fun sizeOf(key: String, value: Bitmap): Int =
@@ -79,7 +74,7 @@ class PdfPages(private val file: File) : AutoCloseable {
      * when [isActive] reports the caller is no longer interested.
      */
     fun render(index: Int, widthPx: Int, isActive: () -> Boolean = { true }): Bitmap? {
-        if (closed || index < 0 || (pageCount in 1..index)) return null
+        if (closed || index < 0 || widthPx <= 0 || (pageCount in 1..index)) return null
         val key = cacheKey(index, widthPx)
         pageCache.get(key)?.let { return it }
         // A short try-lock loop keeps a cancelled page from blocking the one
@@ -90,12 +85,25 @@ class PdfPages(private val file: File) : AutoCloseable {
         try {
             if (closed || !isActive()) return null
             pageCache.get(key)?.let { return it }
-            val pages = openLocked() ?: return null
+            val active = openLocked() ?: return null
             if (index >= pageCount) return null
-            val active = renderer ?: return null
-            val page = runCatching { pages.getPage(index) }.getOrNull() ?: return null
-            val bitmap = runCatching { active.renderImage(index, scaleFor(page, widthPx)) }.getOrNull()
-                ?: return null
+            val page = runCatching { active.openPage(index) }.getOrNull() ?: return null
+            // Explicit try/finally avoids AutoCloseable cast crashes on Android 6-10.
+            val bitmap = try {
+                val scale = pageScale(page.width.toFloat(), page.height.toFloat(), rotated = false, targetWidthPx = widthPx)
+                val targetW = (page.width * scale).toInt().coerceAtLeast(1)
+                val targetH = (page.height * scale).toInt().coerceAtLeast(1)
+                val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                bmp.eraseColor(Color.WHITE)
+                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                bmp
+            } catch (_: OutOfMemoryError) {
+                null
+            } catch (_: Exception) {
+                null
+            } finally {
+                runCatching { page.close() }
+            } ?: return null
             if (!closed && bitmap.allocationByteCount / 1024 <= CACHE_MAX_KB / 2) {
                 pageCache.put(key, bitmap)
             }
@@ -105,68 +113,62 @@ class PdfPages(private val file: File) : AutoCloseable {
         }
     }
 
-    /**
-     * A 72 dpi page is the PDF's own point size, so scaling it to the view keeps
-     * the text legible without allocating a huge bitmap. A rotated page swaps
-     * its axes, and the pixel-area ceiling stops a very tall or wide page from
-     * exhausting the heap.
-     */
-    private fun scaleFor(page: PDPage, widthPx: Int): Float {
-        val box = page.cropBox
-        val rotated = page.rotation == 90 || page.rotation == 270
-        return pageScale(box.width, box.height, rotated, widthPx)
-    }
-
     /** Caller must hold [lock]. Throws [DocumentText.DocumentReadException] when the file is unusable. */
-    private fun openLocked(): PDDocument? {
+    private fun openLocked(): PdfRenderer? {
         if (closed) return null
-        document?.let { if (pageCount > 0) return it }
-        ensureResources()
-        val settings = MemoryUsageSetting.setupTempFileOnly().also { usage ->
-            tempDir()?.let { usage.setTempDir(it) }
+        renderer?.let { if (pageCount > 0) return it }
+        if (!file.isFile || file.length() <= 0L) {
+            throw DocumentText.EmptyException()
         }
-        val loaded = try {
-            PDDocument.load(file, settings)
-        } catch (_: InvalidPasswordException) {
-            throw DocumentText.EncryptedException()
-        } catch (_: OutOfMemoryError) {
-            throw DocumentText.SourceTooLargeException(DocumentText.maxSourceBytes(file.name, null))
+        val pfd = try {
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
         } catch (_: Exception) {
             throw DocumentText.UnsupportedException()
         }
-        val count = runCatching { loaded.numberOfPages }.getOrDefault(0)
+        val built = try {
+            PdfRenderer(pfd)
+        } catch (_: SecurityException) {
+            runCatching { pfd.close() }
+            throw DocumentText.EncryptedException()
+        } catch (_: OutOfMemoryError) {
+            runCatching { pfd.close() }
+            throw DocumentText.SourceTooLargeException(DocumentText.maxSourceBytes(file.name, null))
+        } catch (_: Exception) {
+            runCatching { pfd.close() }
+            throw DocumentText.UnsupportedException()
+        }
+        val count = runCatching { built.pageCount }.getOrDefault(0)
         if (count <= 0) {
-            runCatching { loaded.close() }
+            runCatching { built.close() }
+            runCatching { pfd.close() }
             throw DocumentText.EmptyException()
         }
         if (count > MAX_PAGES) {
-            runCatching { loaded.close() }
+            runCatching { built.close() }
+            runCatching { pfd.close() }
             throw DocumentText.PageLimitException(MAX_PAGES)
         }
-        // Build every field before publishing the document, so a reader that
-        // sees a non-null document also sees a usable renderer and page count.
-        val built = PDFRenderer(loaded).also { it.setSubsamplingAllowed(true) }
+        descriptor = pfd
         renderer = built
         pageCount = count
-        document = loaded
-        return loaded
+        return built
     }
 
-    /** Never blocks the caller: the document is released on a worker thread. */
+    /** Never blocks the caller: the renderer and file descriptor close on a worker thread. */
     override fun close() {
         closed = true
         pageCache.evictAll()
-        // document.close() deletes PDFBox scratch files, which can take a while
-        // on a large file; closing on the frame thread would freeze the UI.
         Thread({
             lock.lock()
             try {
-                val pages = document
-                document = null
+                val active = renderer
+                val pfd = descriptor
                 renderer = null
+                descriptor = null
                 pageCount = 0
                 pageCache.evictAll()
-                runCatching { pages?.close() }
+                runCatching { active?.close() }
+                runCatching { pfd?.close() }
             } finally {
                 lock.unlock()
             }
@@ -202,29 +204,5 @@ class PdfPages(private val file: File) : AutoCloseable {
             val byArea = sqrt(maxPixels.toFloat() / max(1f, w * h))
             return minOf(byWidth, byArea).coerceIn(0.25f, 4.0f)
         }
-
-        @Volatile
-        private var appContext: Context? = null
-
-        /** Cheap: only remembers the context. The resources are unpacked on the first page. */
-        fun initialize(context: Context) {
-            appContext = context.applicationContext
-        }
-
-        private fun tempDir(): File? = appContext?.cacheDir
-
-        /** Unpacks the PDFBox resources once; runs under [lock], i.e. off the main thread. */
-        private fun ensureResources() {
-            val context = appContext ?: return
-            if (resourcesReady) return
-            synchronized(PdfPages::class.java) {
-                if (resourcesReady) return
-                PDFBoxResourceLoader.init(context)
-                resourcesReady = true
-            }
-        }
-
-        @Volatile
-        private var resourcesReady = false
     }
 }

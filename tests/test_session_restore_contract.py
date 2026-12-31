@@ -268,13 +268,15 @@ check("the manifest accepts Word, Excel and PDF from other apps",
       'android:mimeType="application/pdf"' in MANIFEST_XML
       and 'wordprocessingml.document' in MANIFEST_XML
       and 'spreadsheetml.sheet' in MANIFEST_XML)
-check("PDFBox is initialised before the first page is drawn",
-      "ensurePdfInitialized()" in MAIN and "PdfPages.initialize(this)" in MAIN
-      and "PDFRenderer" in PDFPAGES)
-check("a PDF is drawn page by page instead of turned into text",
+check("PDF rendering uses Android native PdfRenderer without PDFBox",
+      "android.graphics.pdf.PdfRenderer" in PDFPAGES
+      and "ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)" in PDFPAGES
+      and "pdfbox" not in PDFPAGES.lower()
+      and "pdfbox" not in (ROOT / "app/build.gradle.kts").read_text(encoding='utf-8').lower())
+check("a PDF is drawn page by page on white paper instead of turned into text",
       "fun render(index: Int, widthPx: Int, isActive: () -> Boolean = { true }): Bitmap?" in PDFPAGES
-      and "MemoryUsageSetting.setupTempFileOnly()" in PDFPAGES
-      and "PDFRenderer(loaded)" in PDFPAGES
+      and "eraseColor(Color.WHITE)" in PDFPAGES
+      and "PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY" in PDFPAGES
       and "class PdfPages(private val file: File) : AutoCloseable" in PDFPAGES)
 check("the preview draws the document itself",
       "fun WordBody(" in DOCVIEWS and "fun SheetBody(" in DOCVIEWS

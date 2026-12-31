@@ -5,7 +5,14 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional release tag (e.g. V1.10.0) to upload signed APK/AAB to'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -101,6 +108,20 @@ jobs:
           path: app/build/outputs/bundle/release/app-release.aab
           if-no-files-found: error
           retention-days: 14
+      - name: Attach signed Android APK and AAB to GitHub Release
+        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+        run: |
+          VER="${TAG#V}"
+          VER="${VER#v}"
+          cp app/build/outputs/apk/release/app-release.apk "Hermes-Text-Editor-${VER}-android.apk"
+          cp app/build/outputs/bundle/release/app-release.aab "Hermes-Text-Editor-${VER}-android.aab"
+          gh release upload "$TAG" \
+            "Hermes-Text-Editor-${VER}-android.apk" \
+            "Hermes-Text-Editor-${VER}-android.aab" \
+            --clobber
       - name: Delete temporary keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/release.keystore"

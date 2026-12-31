@@ -112,20 +112,6 @@ class MainActivity : ComponentActivity() {
         if (uri.scheme == "file") ownedImportFile(uri)?.let { java.io.FileInputStream(it) }
         else contentResolver.openInputStream(uri)
 
-    @Volatile
-    private var pdfInitialized = false
-
-    /** PDFBox needs its resources and a scratch directory before the first page is drawn. */
-    private fun ensurePdfInitialized() {
-        if (pdfInitialized) return
-        synchronized(this) {
-            if (!pdfInitialized) {
-                PdfPages.initialize(this)
-                pdfInitialized = true
-            }
-        }
-    }
-
     /** Removes parse scratch files an earlier crash left in the cache directory. */
     private fun sweepScratchFiles() {
         runCatching {
@@ -464,9 +450,6 @@ class MainActivity : ComponentActivity() {
         // can release it, only the tab model knows when the last reference goes.
         vm.onReleaseUriPermission = ::releasePermission
         pendingSaveTabId = savedInstanceState?.getString("pending_save_tab_id")
-        // A restored tab can hold a PDF, so the renderer is ready before the
-        // first preview is composed rather than on the first open.
-        ensurePdfInitialized()
 
         // A replayed launch intent must NOT overwrite unsaved edits on a
         // recreation (rotation, language switch, process death). Only a truly

@@ -1,8 +1,8 @@
 # Hermes Text Editor
 
-A clean, private, offline-focused text and Markdown editor for Android.
+A clean, private, offline-focused text and Markdown editor for Android and Windows.
 
-**Website:** [sinach9995.github.io/Text-editor](https://sinach9995.github.io/Text-editor/) · **Latest Release:** [v1.9.1](https://github.com/sinach9995/Text-editor/releases/latest) · **Windows Desktop:** [In development (`feat/windows-desktop`)](https://github.com/sinach9995/Text-editor/tree/feat/windows-desktop)
+**Website:** [sinach9995.github.io/Text-editor](https://sinach9995.github.io/Text-editor/) · **Latest Release:** [v1.10.0](https://github.com/sinach9995/Text-editor/releases/latest)
 
 Hermes Text Editor is made for distraction-free writing: open a file, write comfortably, save safely, and return to your work whenever you need it.
 
@@ -10,7 +10,7 @@ Hermes Text Editor is made for distraction-free writing: open a file, write comf
 
 - Create plain-text (`.txt`) and Markdown (`.md`) documents
 - Open `.txt`, `.md`, and `.markdown` files with Android's system file picker
-- Read `.docx`, `.xlsx`, and `.pdf` files as text, and open pictures (`.jpg`, `.png`, `.webp`, `.gif`, `.bmp`, `.heic`) in a read-only preview, without changing the original file
+- Open `.pdf`, `.docx`, `.xlsx`, and pictures (`.jpg`, `.png`, `.webp`, `.gif`, `.bmp`, `.heic`) in read-only formatted previews without changing the original file (native Android `PdfRenderer` with pinch/double-tap zoom, floating page counter, and page scrubber)
 - Open supported files directly from your Android file manager or other apps (such as Telegram); when an external app grants only temporary access, Hermes keeps an app-private copy while the file stays open or on Recent
 - Save the current document normally, with clear save and error feedback
 - Press and hold the floppy icon (bottom-right corner) to use:
@@ -47,7 +47,7 @@ Hermes opens modern Word (`.docx`), modern Excel (`.xlsx`), PDF files and pictur
 
 Each one opens the way it looks, not as extracted text:
 
-- **PDF** — real pages, drawn one at a time as you scroll. Text stays selectable-looking and the page keeps its own layout, fonts and images. Files up to **200 MB** are parsed from disk instead of memory, so a big PDF does not exhaust the phone.
+- **PDF** — real pages rendered with Android's native `PdfRenderer`, with pinch/double-tap zoom (`1x–4x`), a floating `current / total` page counter pill, and a draggable page scrubber. No bundled third-party PDF engine.
 - **Word** — headings, bold/italic/underline runs, bullet lists, alignment and tables, laid out the way the document set them.
 - **Excel** — a cell grid with the sheet tabs, numeric cells right-aligned, bold cells kept bold, and each sheet's own column widths.
 - **Pictures** — JPEG, PNG, GIF, WebP, BMP, HEIC/HEIF shown as a preview at full width.
@@ -89,16 +89,31 @@ Your files remain on your device. The app accesses a file only when you choose i
 
 ## Install
 
-1. Open the [latest GitHub Release](https://github.com/sinach9995/Text-editor/releases/latest).
-2. Download the signed release APK — not the debug APK.
-3. Open the downloaded APK on your Android device and follow Android's installation steps.
-4. If Google Play Protect recommends a scan for a newly published direct-download APK, choose **Scan app**.
+Open the [latest GitHub Release (v1.10.0)](https://github.com/sinach9995/Text-editor/releases/latest):
 
-> **Note:** GitHub APKs are installed directly rather than through Google Play. Android may show a scan recommendation for a newly published build. This does not change the app's offline/privacy design.
+### Android
+1. Download `Hermes-Text-Editor-1.10.0-android.apk` — not the debug APK.
+2. Open the downloaded APK on your Android device and follow Android's installation steps.
+3. If Google Play Protect recommends a scan for a newly published direct-download APK, choose **Scan app**.
+
+### Windows (x64)
+1. Download `Hermes-Text-Editor-1.10.0-windows-x64-setup.exe` (NSIS installer, current user) or `Hermes-Text-Editor-1.10.0-windows-x64-portable.exe` (single portable executable).
+2. Run the installer or launch the portable executable directly.
+
+> **Note:** Direct GitHub downloads are not distributed through Google Play or the Microsoft Store, so Android or Windows may show a standard scan/SmartScreen prompt for a newly published build. This does not change the app's offline/privacy design.
 
 ## Requirements
 
-- Android 6.0 (API 23) or later
+- **Android:** 6.0 (API 23) or later
+- **Windows:** Windows 10/11 (x64) with Microsoft Edge WebView2 (preinstalled on Windows 11 and most Windows 10 systems)
+
+## Windows
+
+A lightweight offline Windows desktop edition lives in [`windows/`](windows) (built with Tauri v2 + Windows Edge WebView2):
+
+- Opens `.md`, `.markdown`, and `.txt` (UTF-8, UTF-16 LE, and UTF-16 BE) files directly in **Markdown Preview** (GFM tables, headings, lists, task lists, code blocks, Persian/RTL support) with instant switching to live-styled Markdown source (`Ctrl+E`) and inline table editing
+- Multi-tab workspace (up to 10 tabs, local draft recovery with safe close flush, Recent page), Find (`Ctrl+F`, `Enter`/`Shift+Enter`), Undo/Redo, font zoom (`Ctrl+Wheel` / `Ctrl+=` / `Ctrl+-`), Light/Dark themes, English/فارسی UI, atomic saves, **Save as…**, and **Export as plain text…**
+- Supports drag-and-drop and Windows **Open with** file association for `.md`, `.markdown`, and `.txt` (NSIS installer and portable `.exe`)
 
 ## The buttons
 
@@ -128,8 +143,8 @@ Up to ten documents can stay open, and the app refuses new tabs once the combine
 
 ## Current version
 
-- **Version:** 1.9.1
-- **Version code:** 20
+- **Version:** 1.10.0
+- **Android version code:** 21
 - **Package:** `com.asoraksh.hermeseditor`
 
 ## Independent project notice
@@ -140,7 +155,7 @@ It was created with assistance from the Hermes Agent AI and Notion AI as develop
 
 ## Development
 
-This repository contains the Android source code and GitHub Actions configuration used to build debug APKs and signed release APK/AAB files.
+This repository contains the Android source code, the Windows desktop Tauri v2 source code (`windows/`), and GitHub Actions configuration used to build and attach Android APK/AAB and Windows installer/portable EXE release files.
 
 For security, signing keys, passwords, tokens, and GitHub Actions secret values are never stored in this repository.
 
