@@ -81,10 +81,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
         run: |
-          SETUP_EXE=$(find dist/Hermes-Editor-windows-installer-exe -name '*.exe' | head -n 1)
-          PORTABLE_EXE="dist/Hermes-Editor-windows-portable-exe/hermes-text-editor.exe"
+          SETUP_EXE=$(find dist/Hermes-Editor-windows-installer-exe -type f -name '*.exe' | head -n 1)
+          PORTABLE_EXE=$(find dist/Hermes-Editor-windows-portable-exe -type f -name '*.exe' | head -n 1)
           if [ ! -f "$SETUP_EXE" ] || [ ! -f "$PORTABLE_EXE" ]; then
             echo "ERROR: expected Windows release binaries not found" >&2
+            find dist -maxdepth 3 >&2
             exit 1
           fi
           VER="${TAG#V}"
@@ -94,4 +95,5 @@ jobs:
           gh release upload "$TAG" \
             "Hermes-Text-Editor-${VER}-windows-x64-setup.exe" \
             "Hermes-Text-Editor-${VER}-windows-x64-portable.exe" \
+            -R "${{ github.repository }}" \
             --clobber
