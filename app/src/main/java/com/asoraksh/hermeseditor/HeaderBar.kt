@@ -52,6 +52,7 @@ internal fun HeaderBar(
     onCloseTab: (String) -> Unit,
     onHome: () -> Unit,
     versionName: String,
+    documentView: DocumentText.View? = null,
 ) {
     var expanded by remember { mutableStateOf(false) }
     var about by remember { mutableStateOf(false) }
@@ -114,24 +115,30 @@ internal fun HeaderBar(
                     onClick = { setLang(if (lang == "fa") "en" else "fa"); expanded = false },
                 )
                 if (showingDoc) {
-                    DropdownMenuItem(text = { Text(stringResource(R.string.dir_menu)) }, onClick = { onDirRequest(); expanded = false })
-                    if (isMarkdown) {
+                    if (documentView == null || documentView == DocumentText.View.WORD) {
+                        DropdownMenuItem(text = { Text(stringResource(R.string.dir_menu)) }, onClick = { onDirRequest(); expanded = false })
+                    }
+                    if (documentView == null && isMarkdown) {
                         DropdownMenuItem({ Text(stringResource(if (previewing) R.string.edit_md else R.string.preview_md)) }, onClick = { onTogglePreview(); expanded = false })
                     }
-                    DropdownMenuItem({ Text(stringResource(R.string.find)) }, onClick = { onFind(); expanded = false })
-                }
-                Row(
-                    Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 12.dp, end = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(stringResource(R.string.font_size), modifier = Modifier.weight(1f), fontSize = 16.sp, color = MaterialTheme.colorScheme.onSurface)
-                    FontStep("−", enabled = fontSize > 13f) { onFontSize(fontSize - 1f) }
-                    Box(Modifier.width(28.dp), contentAlignment = Alignment.Center) {
-                        Text("${fontSize.toInt()}", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
+                    if (documentView == null) {
+                        DropdownMenuItem({ Text(stringResource(R.string.find)) }, onClick = { onFind(); expanded = false })
                     }
-                    FontStep("+", enabled = fontSize < 30f) { onFontSize(fontSize + 1f) }
                 }
-                if (showingDoc) {
+                if (!showingDoc || documentView == null || documentView == DocumentText.View.WORD) {
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 12.dp, end = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(stringResource(R.string.font_size), modifier = Modifier.weight(1f), fontSize = 16.sp, color = MaterialTheme.colorScheme.onSurface)
+                        FontStep("−", enabled = fontSize > 13f) { onFontSize(fontSize - 1f) }
+                        Box(Modifier.width(28.dp), contentAlignment = Alignment.Center) {
+                            Text("${fontSize.toInt()}", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
+                        }
+                        FontStep("+", enabled = fontSize < 30f) { onFontSize(fontSize + 1f) }
+                    }
+                }
+                if (showingDoc && documentView == null) {
                     DropdownMenuItem({ Text(stringResource(R.string.discard)) }, onClick = { onDiscardRequest(); expanded = false })
                 }
                 DropdownMenuItem({ Text(stringResource(R.string.help)) }, onClick = { onHelpRequest(); expanded = false })

@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://sinach9995.github.io/Text-editor/sitemap.xml

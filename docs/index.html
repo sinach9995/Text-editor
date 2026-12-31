@@ -1,0 +1,600 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Hermes Text Editor — Private, Offline Text &amp; Markdown Editor for Android &amp; Windows</title>
+  <meta name="description" content="Hermes Text Editor is a clean, private, offline text and Markdown editor for Android and Windows with tabs, Persian/RTL support, and read-only PDF, Word, Excel, and image preview. No ads, no tracking, no internet permission on Android.">
+  <link rel="canonical" href="https://sinach9995.github.io/Text-editor/">
+  <meta name="robots" content="index, follow">
+  <!-- Paste Google Search Console verification meta tag here -->
+
+  <meta name="theme-color" content="#17191F">
+  <link rel="icon" type="image/png" href="icon.png">
+  <link rel="apple-touch-icon" href="icon.png">
+
+  <!-- Open Graph -->
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Hermes Text Editor">
+  <meta property="og:title" content="Hermes Text Editor — Private, Offline Text &amp; Markdown Editor">
+  <meta property="og:description" content="Distraction-free, offline text and Markdown editor for Android and Windows with tabs, Persian/RTL support, and on-device PDF, Word, Excel, and image preview.">
+  <meta property="og:url" content="https://sinach9995.github.io/Text-editor/">
+  <meta property="og:image" content="https://sinach9995.github.io/Text-editor/icon.png">
+
+  <!-- Twitter Card -->
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="Hermes Text Editor — Private, Offline Text &amp; Markdown Editor">
+  <meta name="twitter:description" content="Distraction-free, offline text and Markdown editor for Android and Windows. No ads, no tracking, no internet permission on Android.">
+  <meta name="twitter:image" content="https://sinach9995.github.io/Text-editor/icon.png">
+
+  <!-- Structured Data -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Hermes Text Editor",
+    "description": "A clean, private, offline text and Markdown editor for Android and Windows with tabs, Persian/RTL support, and read-only PDF, Word, Excel, and image preview.",
+    "applicationCategory": "ProductivityApplication",
+    "operatingSystem": "Android 6.0+, Windows 10/11 (x64)",
+    "softwareVersion": "1.10.0",
+    "url": "https://sinach9995.github.io/Text-editor/",
+    "downloadUrl": "https://github.com/sinach9995/Text-editor/releases/latest",
+    "codeRepository": "https://github.com/sinach9995/Text-editor",
+    "license": "https://github.com/sinach9995/Text-editor/blob/main/LICENSE",
+    "image": "https://sinach9995.github.io/Text-editor/icon.png",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    },
+    "author": {
+      "@type": "Person",
+      "name": "Sina Chaghamirza",
+      "alternateName": "AsoraKSH"
+    }
+  }
+  </script>
+
+  <style>
+    :root {
+      --bg: #17191F;
+      --surface: #1F222B;
+      --surface-elevated: #252935;
+      --border: #313646;
+      --text: #F2F4F8;
+      --muted: #A7B0C0;
+      --accent: #7AA2F7;
+      --accent-hover: #96B5F9;
+      --accent-ink: #0F1219;
+      --ok: #73DACA;
+      --warn: #E0AF68;
+      --radius: 14px;
+      --max-width: 980px;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      background-color: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    a:hover {
+      text-decoration: underline;
+    }
+
+    .container {
+      width: 100%;
+      max-width: var(--max-width);
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Header */
+    header {
+      border-bottom: 1px solid var(--border);
+      background-color: rgba(23, 25, 31, 0.92);
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      backdrop-filter: blur(8px);
+    }
+
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 64px;
+      gap: 16px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      color: var(--text);
+      font-weight: 600;
+      font-size: 1rem;
+    }
+
+    .brand:hover {
+      text-decoration: none;
+    }
+
+    .brand img {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      display: block;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      font-size: 0.92rem;
+    }
+
+    .nav-links a {
+      color: var(--muted);
+    }
+
+    .nav-links a:hover {
+      color: var(--text);
+      text-decoration: none;
+    }
+
+    /* Hero */
+    .hero {
+      padding: 64px 0 48px;
+      text-align: center;
+    }
+
+    .hero-icon {
+      width: 96px;
+      height: 96px;
+      border-radius: 22px;
+      margin: 0 auto 24px;
+      display: block;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+      border: 1px solid var(--border);
+    }
+
+    .hero h1 {
+      margin: 0 0 14px;
+      font-size: clamp(2rem, 5vw, 3.1rem);
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      line-height: 1.15;
+    }
+
+    .hero-subtitle {
+      margin: 0 auto 28px;
+      max-width: 640px;
+      font-size: 1.12rem;
+      color: var(--muted);
+    }
+
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 12px;
+      margin-bottom: 26px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 12px 22px;
+      border-radius: 10px;
+      font-size: 0.96rem;
+      font-weight: 600;
+      transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+      border: 1px solid transparent;
+    }
+
+    .btn:hover {
+      text-decoration: none;
+      transform: translateY(-1px);
+    }
+
+    .btn-primary {
+      background-color: var(--accent);
+      color: var(--accent-ink);
+    }
+
+    .btn-primary:hover {
+      background-color: var(--accent-hover);
+    }
+
+    .btn-secondary {
+      background-color: var(--surface);
+      color: var(--text);
+      border-color: var(--border);
+    }
+
+    .btn-secondary:hover {
+      background-color: var(--surface-elevated);
+      border-color: #464D63;
+    }
+
+    .badges {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px;
+      list-style: none;
+      padding: 0;
+      margin: 0;
+    }
+
+    .badge {
+      font-size: 0.82rem;
+      font-weight: 500;
+      color: var(--muted);
+      background-color: var(--surface);
+      border: 1px solid var(--border);
+      padding: 4px 12px;
+      border-radius: 999px;
+    }
+
+    .badge-ok {
+      color: var(--ok);
+      border-color: rgba(115, 218, 202, 0.35);
+      background-color: rgba(115, 218, 202, 0.08);
+    }
+
+    .badge-dev {
+      color: var(--warn);
+      border-color: rgba(224, 175, 104, 0.35);
+      background-color: rgba(224, 175, 104, 0.08);
+    }
+
+    /* Sections */
+    section {
+      padding: 44px 0;
+      border-top: 1px solid var(--border);
+    }
+
+    section h2 {
+      margin: 0 0 10px;
+      font-size: 1.6rem;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+    }
+
+    .section-lead {
+      margin: 0 0 28px;
+      color: var(--muted);
+      max-width: 680px;
+    }
+
+    /* Privacy strip */
+    .privacy-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+      gap: 12px;
+    }
+
+    .privacy-item {
+      background-color: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      font-size: 0.94rem;
+      font-weight: 600;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .privacy-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background-color: var(--ok);
+      flex-shrink: 0;
+    }
+
+    /* Feature cards */
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 16px;
+    }
+
+    .card {
+      background-color: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+    }
+
+    .card h3 {
+      margin: 0 0 8px;
+      font-size: 1.08rem;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .card p {
+      margin: 0;
+      font-size: 0.94rem;
+      color: var(--muted);
+    }
+
+    /* Platforms */
+    .platform-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 18px;
+    }
+
+    .platform-card {
+      background-color: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 18px;
+    }
+
+    .platform-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+
+    .platform-head h3 {
+      margin: 0;
+      font-size: 1.2rem;
+    }
+
+    .platform-card ul {
+      margin: 12px 0 0;
+      padding-left: 18px;
+      color: var(--muted);
+      font-size: 0.94rem;
+    }
+
+    .platform-card li {
+      margin-bottom: 6px;
+    }
+
+    .platform-card code {
+      background-color: var(--surface-elevated);
+      color: var(--text);
+      padding: 2px 6px;
+      border-radius: 5px;
+      font-size: 0.85em;
+    }
+
+    /* Footer */
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 36px 0 48px;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+
+    .footer-notice {
+      background-color: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 20px;
+      margin-bottom: 22px;
+      font-size: 0.88rem;
+      line-height: 1.55;
+    }
+
+    .footer-notice strong {
+      color: var(--text);
+    }
+
+    .footer-bottom {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+    }
+
+    @media (max-width: 600px) {
+      .hero {
+        padding: 44px 0 36px;
+      }
+
+      .nav-links {
+        gap: 14px;
+        font-size: 0.86rem;
+      }
+
+      .nav-hide-mobile {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <a class="brand" href="#">
+        <img src="icon.png" alt="Hermes Text Editor app icon" width="28" height="28">
+        <span>Hermes Text Editor</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="#privacy" class="nav-hide-mobile">Privacy</a>
+        <a href="#features">Features</a>
+        <a href="#platforms">Platforms</a>
+        <a href="https://github.com/sinach9995/Text-editor">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <div class="container">
+      <div class="hero">
+        <img class="hero-icon" src="icon.png" alt="Hermes Text Editor icon" width="96" height="96">
+        <h1>Hermes Text Editor</h1>
+        <p class="hero-subtitle">
+          A clean, private, offline-focused text and Markdown editor for Android and Windows. Open a file, write comfortably, save safely, and keep your files on your device.
+        </p>
+        <div class="cta-row">
+          <a class="btn btn-primary" href="https://github.com/sinach9995/Text-editor/releases/latest">Download v1.10.0 (Android &amp; Windows)</a>
+          <a class="btn btn-secondary" href="https://github.com/sinach9995/Text-editor">View on GitHub</a>
+        </div>
+        <ul class="badges" aria-label="Project details">
+          <li class="badge badge-ok">v1.10.0</li>
+          <li class="badge badge-ok">Android 6.0+</li>
+          <li class="badge badge-ok">Windows 10/11 (x64)</li>
+          <li class="badge badge-ok">100% Offline</li>
+          <li class="badge">MIT License</li>
+        </ul>
+      </div>
+
+      <section id="privacy">
+        <h2>Privacy &amp; Offline First</h2>
+        <p class="section-lead">
+          Your documents remain on your device. Hermes Text Editor accesses files only when you pick them through Android's system file picker or open them from another app.
+        </p>
+        <div class="privacy-grid">
+          <div class="privacy-item"><span class="privacy-dot" aria-hidden="true"></span>No ads</div>
+          <div class="privacy-item"><span class="privacy-dot" aria-hidden="true"></span>No analytics</div>
+          <div class="privacy-item"><span class="privacy-dot" aria-hidden="true"></span>No tracking</div>
+          <div class="privacy-item"><span class="privacy-dot" aria-hidden="true"></span>No WebView</div>
+          <div class="privacy-item"><span class="privacy-dot" aria-hidden="true"></span>No cloud sync</div>
+          <div class="privacy-item"><span class="privacy-dot" aria-hidden="true"></span>No Internet permission</div>
+        </div>
+      </section>
+
+      <section id="features">
+        <h2>Key Features</h2>
+        <p class="section-lead">
+          Built for distraction-free writing, reliable local saves, and quick on-device reading across text, Markdown, office documents, and images.
+        </p>
+        <div class="grid">
+          <article class="card">
+            <h3>Plain Text &amp; Markdown</h3>
+            <p>Create and edit <code>.txt</code>, <code>.md</code>, and <code>.markdown</code> files with live styled Markdown source editing and a readable Preview mode that supports headings, emphasis, lists, task lists, links, quotes, code blocks, and aligned GitHub-style tables. Export a clean plain-text copy without modifying the original Markdown file.</p>
+          </article>
+          <article class="card">
+            <h3>Tabs, Draft Recovery &amp; Undo/Redo</h3>
+            <p>Keep up to ten documents open in a scrollable tab strip. Each tab preserves its own unsaved draft, scroll position, Markdown preview state, writing direction, and bounded Undo/Redo history, with automatic local draft recovery and a Recent files page behind the app icon.</p>
+          </article>
+          <article class="card">
+            <h3>Find &amp; Comfortable Reading</h3>
+            <p>Search inside the current document with match highlighting, current/total match counts, and previous/next navigation. Adjust text size using two-finger pinch zoom or the menu stepper, and move through long files with a draggable fast scrollbar.</p>
+          </article>
+          <article class="card">
+            <h3>English &amp; فارسی (Persian) with RTL/LTR</h3>
+            <p>Switch between English and Persian (فارسی) interfaces and control Right-to-Left (RTL) or Left-to-Right (LTR) writing direction. When a clearly Persian or English document does not match the current direction, Hermes offers a local direction suggestion.</p>
+          </article>
+          <article class="card">
+            <h3>Light &amp; Dark Themes</h3>
+            <p>Write comfortably day or night with built-in Light and Dark themes, a compact bottom-right floating action layout that adapts when the keyboard opens, and an interactive English/فارسی Help &amp; Guide you can replay anytime.</p>
+          </article>
+          <article class="card">
+            <h3>Read-Only Document &amp; Image Preview (Android)</h3>
+            <p>Open PDF (native Android <code>PdfRenderer</code>, pinch/double-tap zoom, floating page counter, page scrubber, and page caching), Word (<code>.docx</code>, selectable with RTL, numbered lists, links, and scrollable rich tables), Excel (<code>.xlsx</code> with sheet tabs and two-way scrolling), and zoomable images directly on your device without altering the originals.</p>
+          </article>
+        </div>
+      </section>
+
+      <section id="platforms">
+        <h2>Platforms</h2>
+        <p class="section-lead">
+          Hermes Text Editor v1.10.0 is available now on both Android and Windows Desktop from the same repository.
+        </p>
+        <div class="platform-grid">
+          <article class="platform-card">
+            <div>
+              <div class="platform-head">
+                <h3>Android</h3>
+                <span class="badge badge-ok">v1.10.0 Available</span>
+              </div>
+              <p style="margin:0;color:var(--muted);font-size:0.95rem;">
+                Native Kotlin app distributed as a signed release APK on GitHub Releases. No Google Play account required.
+              </p>
+              <ul>
+                <li>Requires Android 6.0 (API 23) or later</li>
+                <li>Package: <code>com.asoraksh.hermeseditor</code></li>
+                <li>Native <code>PdfRenderer</code>, formatted Word/Excel &amp; image previews</li>
+                <li>Temporary-grant files (e.g., from Telegram) stay usable offline while open or in Recent</li>
+              </ul>
+            </div>
+            <div>
+              <a class="btn btn-primary" href="https://github.com/sinach9995/Text-editor/releases/latest">Download Android APK</a>
+            </div>
+          </article>
+
+          <article class="platform-card">
+            <div>
+              <div class="platform-head">
+                <h3>Windows Desktop</h3>
+                <span class="badge badge-ok">v1.10.0 Available</span>
+              </div>
+              <p style="margin:0;color:var(--muted);font-size:0.95rem;">
+                Lightweight offline desktop editor built with Tauri v2 + WebView2, shipped as both an NSIS installer and a portable executable.
+              </p>
+              <ul>
+                <li>Requires Windows 10/11 (x64) with Microsoft Edge WebView2</li>
+                <li>UTF-8, UTF-16 LE &amp; UTF-16 BE <code>.txt</code> and <code>.md</code> editing with inline table editor</li>
+                <li>Drag-and-drop, Open with associations, tabs, draft recovery &amp; Find</li>
+              </ul>
+            </div>
+            <div>
+              <a class="btn btn-primary" href="https://github.com/sinach9995/Text-editor/releases/latest">Download Windows EXE</a>
+            </div>
+          </article>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer>
+    <div class="container">
+      <div class="footer-notice">
+        <strong>Independent project notice:</strong> Hermes Text Editor is an independent project by Sina Chaghamirza under AsoraKSH. It was created with assistance from the Hermes Agent AI and Notion AI as development tools. It is <strong>not</strong> built, maintained, endorsed, sponsored, or affiliated with any Hermes team, organization, company, or product. Use of those AI tools does not imply an official relationship or endorsement.
+      </div>
+      <div class="footer-bottom">
+        <span>&copy; 2026 Sina Chaghamirza (AsoraKSH) &middot; Released under the <a href="https://github.com/sinach9995/Text-editor/blob/main/LICENSE">MIT License</a>.</span>
+        <div class="footer-links">
+          <a href="https://github.com/sinach9995/Text-editor">Repository</a>
+          <a href="https://github.com/sinach9995/Text-editor/releases">Releases</a>
+          <a href="https://github.com/sinach9995/Text-editor/tree/main/windows">Windows Source</a>
+          <a href="https://github.com/sinach9995/Text-editor/issues">Issues</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>
